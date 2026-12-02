@@ -1,1 +1,37 @@
 # fabric-powerbi-snippets
+
+Practical, runnable snippets for Microsoft Fabric and Power BI. Each snippet is a small, self-contained pattern you can copy into a notebook, pipeline, semantic model, or SQL session.
+
+> **Hinweis (DE):** Diese Sammlung enthält praxisnahe, unabhängig ausführbare Snippets für Microsoft Fabric und Power BI – nach Kategorie geordnet und zur direkten Übernahme in Notebooks, Pipelines und semantische Modelle gedacht.
+
+All code and comments are in English. Snippet READMEs start with a short German description for indexing.
+
+## Categories
+
+| Folder | Contents |
+| --- | --- |
+| [`pyspark-fabric/`](pyspark-fabric/) | PySpark notebooks and jobs for Fabric Lakehouses (Delta maintenance, ingestion, quality). |
+| [`sempy-labs/`](sempy-labs/) | Semantic Link / SemPy Labs automation for workspaces, models, and refresh. |
+| [`dax/`](dax/) | Reusable DAX measure and calculation patterns. |
+| [`power-query/`](power-query/) | Power Query M snippets for semantic models and dataflows. |
+| [`azure-sql-synapse/`](azure-sql-synapse/) | T-SQL patterns for Azure SQL and dedicated/serverless Synapse pools. |
+
+Empty category folders are placeholders; snippets will be added over time.
+
+## Snippet index
+
+| Date | Category | Title | Summary |
+| --- | --- | --- | --- |
+| 2026-12-02 | [pyspark-fabric](pyspark-fabric/delta-table-maintenance-optimize-vorder-vacuum/) | [Automated Delta Table Maintenance (OPTIMIZE, V-Order & VACUUM)](pyspark-fabric/delta-table-maintenance-optimize-vorder-vacuum/) | Production-safe PySpark maintenance for Fabric Lakehouse Delta tables: discovery, OPTIMIZE with V-Order, 168-hour VACUUM, dry-run, and metrics. |
+
+The machine-readable catalog is [`manifest.json`](manifest.json).
+
+## Using a snippet
+
+1. Open the snippet folder and read its `README.md`.
+2. Copy the script or query into a Fabric notebook, pipeline, model, or SQL session as documented there.
+3. Keep the snippet's safe defaults (for example dry-run and 168-hour VACUUM retention) until you have reviewed the plan against your Lakehouse.
+
+## License
+
+This repository is licensed under the [MIT License](LICENSE).
