@@ -5,7 +5,7 @@ models in one or more workspaces, then reports per table:
 
 * DirectLakeBehavior and DirectQuery fallback reason
 * Guardrail utilisation (rows, Parquet files, row groups, model size)
-  versus the workspace capacity SKU
+  versus the workspace capacity SKU (trial SKUs such as FTL64 map to F64)
 * Framing freshness (last model/table refresh vs. latest Delta commit)
 
 Defaults never modify semantic models. The only optional write is appending
@@ -19,6 +19,7 @@ Requires Semantic Link Labs and lxml in a Fabric notebook:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -31,6 +32,11 @@ from sempy_labs.directlake import (
     get_directlake_guardrails_for_sku,
     get_sku_size,
 )
+
+try:
+    from sempy_labs.directlake import get_direct_lake_guardrails
+except ImportError:  # older semantic-link-labs
+    from sempy_labs.directlake._guardrails import get_direct_lake_guardrails
 from sempy_labs.lakehouse import get_lakehouse_tables
 from sempy_labs.tom import connect_semantic_model
 
@@ -70,8 +76,37 @@ RESULT_COLUMNS = [
     "delta_last_commit_utc",
     "framing_status",
     "error_message",
+    "note",
     "checked_at_utc",
 ]
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+ONELAKE_DFS_HOST = "onelake.dfs.fabric.microsoft.com"
+SKU_TO_FABRIC_F = {
+    "FT1": "F64",
+    "TRIAL": "F64",
+    "FABRICTRIAL": "F64",
+    "TRIALCAPACITY": "F64",
+    "P1": "F64",
+    "P2": "F128",
+    "P3": "F256",
+    "P4": "F512",
+    "P5": "F1024",
+    "A1": "F8",
+    "A2": "F16",
+    "A3": "F32",
+    "A4": "F64",
+    "A5": "F128",
+    "A6": "F256",
+    "A7": "F512",
+    "A8": "F1024",
+    "EM": "F8",
+    "EM1": "F8",
+    "EM2": "F16",
+    "EM3": "F32",
+}
 
 
 @dataclass(frozen=True)
@@ -110,17 +145,55 @@ CONFIG = CheckConfig(
 )
 
 
-def _warn_if_lxml_missing() -> None:
-    """Non-fatal check: SKU guardrails and lakehouse stats need lxml."""
+def _lxml_available() -> bool:
     try:
         import lxml  # noqa: F401
+
+        return True
     except ImportError:
-        print(
-            "Warning: optional dependency 'lxml' is not installed. "
-            "get_directlake_guardrails_for_sku and get_lakehouse_tables will fail, "
-            "so guardrail usage and lakehouse stats stay UNKNOWN. "
-            "Install with: %pip install semantic-link-labs lxml --q"
-        )
+        return False
+
+
+def _warn_if_lxml_missing() -> bool:
+    """Non-fatal check: SKU guardrails HTML parse needs lxml. Return True if present."""
+    if _lxml_available():
+        return True
+    print(
+        "Warning: optional dependency 'lxml' is not installed. "
+        "SKU guardrail lookup (pd.read_html) will fail. "
+        "Install with: %pip install semantic-link-labs lxml --q"
+    )
+    return False
+
+
+def _is_lakehouse_attached() -> bool:
+    try:
+        from sempy_labs.lakehouse import lakehouse_attached
+
+        return bool(lakehouse_attached())
+    except Exception:
+        try:
+            from sempy_labs.lakehouse._lakehouse import lakehouse_attached
+
+            return bool(lakehouse_attached())
+        except Exception:
+            return False
+
+
+def _join_notes(*parts: Any) -> str | None:
+    items: list[str] = []
+    for part in parts:
+        if part is None:
+            continue
+        text = str(part).strip()
+        if text and text not in items:
+            items.append(text)
+    return "; ".join(items) if items else None
+
+
+def _is_uuid(value: Any) -> bool:
+    text = str(value or "").strip()
+    return bool(text) and _UUID_RE.match(text) is not None
 
 
 def _now_utc() -> datetime:
@@ -166,6 +239,42 @@ def _as_optional_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _map_sku_to_fabric_f(sku: str | None) -> str | None:
+    """Map trial / Power BI SKUs to the Fabric F-SKU used in the guardrail table."""
+    if not sku:
+        return None
+    upper = str(sku).strip().upper().replace(" ", "")
+    if not upper:
+        return None
+    if upper in SKU_TO_FABRIC_F:
+        return SKU_TO_FABRIC_F[upper]
+    ftl = re.fullmatch(r"FTL(\d+)", upper)
+    if ftl:
+        return f"F{ftl.group(1)}"
+    ft = re.fullmatch(r"FT(\d+)", upper)
+    if ft:
+        number = int(ft.group(1))
+        return "F64" if number == 1 else f"F{number}"
+    if upper.startswith("F") and upper[1:].isdigit():
+        return f"F{int(upper[1:])}"
+    return None
+
+
+def _sku_guardrail_candidates(sku: str | None) -> list[str]:
+    if not sku:
+        return []
+    text = str(sku).strip()
+    upper = text.upper().replace(" ", "")
+    mapped = _map_sku_to_fabric_f(text)
+    candidates: list[str] = []
+    for item in (text, upper, mapped):
+        if not item:
+            continue
+        if item not in candidates and item.upper() not in {c.upper() for c in candidates}:
+            candidates.append(item)
+    return candidates
 
 
 def _parse_limit(value: Any) -> int | None:
@@ -338,96 +447,146 @@ def _is_included(model_name: str, config: CheckConfig) -> bool:
     return True
 
 
-def _guardrail_limits_from_sku(sku: str | None) -> dict[str, int | None]:
-    empty = {
+def _flatten_column_name(col: Any) -> str:
+    if isinstance(col, tuple):
+        col = " ".join(str(part) for part in col if part and str(part) != "nan")
+    return str(col).replace("^1^", "").strip().lower()
+
+
+def _guardrail_cell(frame: pd.DataFrame, *needles: str) -> Any:
+    """Read the first row's cell whose column name contains all needle tokens."""
+    if frame is None or frame.empty:
+        return None
+    columns = {_flatten_column_name(col): col for col in frame.columns}
+    for needle in needles:
+        tokens = [token for token in _flatten_column_name(needle).split() if token]
+        for name, original in columns.items():
+            if all(token in name for token in tokens):
+                series = frame[original]
+                if series is None or len(series) == 0:
+                    continue
+                try:
+                    return series.iloc[0]
+                except Exception:
+                    continue
+    return None
+
+
+def _rows_limit_from_cell(value: Any, column_hint: str | None) -> int | None:
+    parsed = _parse_limit(value)
+    if parsed is None:
+        return None
+    hint = (column_hint or "").lower()
+    if "million" in hint or parsed < 100_000:
+        return parsed * 1_000_000
+    return parsed
+
+
+def _match_guardrail_rows(frame: pd.DataFrame, sku: str) -> pd.DataFrame:
+    if frame is None or frame.empty or not sku:
+        return frame.iloc[0:0] if frame is not None else pd.DataFrame()
+    col = frame.columns[0]
+    series = frame[col].astype(str).str.strip()
+    wanted = sku.strip().upper()
+    exact = frame[series.str.upper() == wanted]
+    if not exact.empty:
+        return exact
+    # HTML cells like "F64/FT1/P1" if explode did not run.
+    contains = frame[series.str.upper().str.contains(
+        rf"(?:^|/){re.escape(wanted)}(?:/|$)", regex=True, na=False
+    )]
+    return contains
+
+
+def _load_guardrail_row(sku: str | None) -> tuple[pd.DataFrame | None, str | None, str | None]:
+    """Return (row, lookup_sku, error_note) using mapped aliases and case-insensitive match."""
+    candidates = _sku_guardrail_candidates(sku)
+    if not candidates:
+        return None, None, "capacity SKU is unknown"
+
+    last_error = None
+    for candidate in candidates:
+        try:
+            frame = get_directlake_guardrails_for_sku(candidate)
+        except Exception as exc:
+            last_error = str(exc)
+            print(f"Could not load Direct Lake guardrails for SKU {candidate}: {exc}")
+            continue
+        if frame is not None and not frame.empty:
+            return frame, candidate, None
+
+    try:
+        full = get_direct_lake_guardrails()
+    except Exception as exc:
+        last_error = str(exc)
+        print(f"Could not load Direct Lake guardrail table: {exc}")
+        full = None
+
+    if full is not None and not full.empty:
+        for candidate in candidates:
+            matched = _match_guardrail_rows(full, candidate)
+            if matched is not None and not matched.empty:
+                return matched, candidate, None
+
+    tried = ", ".join(candidates)
+    note = f"no guardrail row for SKU {sku}"
+    if tried and tried != str(sku):
+        note = f"no guardrail row for SKU {sku} (tried {tried})"
+    if last_error:
+        note = _join_notes(note, last_error) or note
+    print(f"No Direct Lake guardrail row found for SKU {sku} (tried {tried}).")
+    return None, candidates[-1], note
+
+
+def _guardrail_limits_from_sku(sku: str | None) -> dict[str, Any]:
+    empty: dict[str, Any] = {
         "parquet_files_limit": None,
         "row_groups_limit": None,
         "row_count_limit": None,
         "model_size_limit_bytes": None,
+        "lookup_sku": None,
+        "note": None,
     }
     if not sku:
-        return empty
-    try:
-        guardrail = get_directlake_guardrails_for_sku(sku)
-    except Exception as exc:
-        print(f"Could not load Direct Lake guardrails for SKU {sku}: {exc}")
-        return empty
-    if guardrail is None or guardrail.empty:
-        print(f"No Direct Lake guardrail row found for SKU {sku}.")
+        empty["note"] = "capacity SKU is unknown"
         return empty
 
-    def _flat_col(col: Any) -> str:
-        if isinstance(col, tuple):
-            col = " ".join(str(part) for part in col if part and str(part) != "nan")
-        return str(col).replace("^1^", "").strip().lower()
+    frame, lookup_sku, error_note = _load_guardrail_row(sku)
+    empty["lookup_sku"] = lookup_sku
+    if frame is None or frame.empty:
+        empty["note"] = error_note or f"no guardrail row for SKU {sku}"
+        return empty
 
-    columns = {_flat_col(col): col for col in guardrail.columns}
-
-    def _col_like(*needles: str) -> Any:
-        for needle in needles:
-            for name, original in columns.items():
-                if needle in name:
-                    return guardrail[original].iloc[0]
-        return None
-
-    parquet_limit = _parse_limit(_col_like("parquet files per table"))
-    row_group_limit = _parse_limit(_col_like("row groups per table"))
-    rows_millions = _parse_limit(_col_like("rows per table"))
-    model_size_gb = _parse_limit(_col_like("max model size"))
+    parquet_limit = _parse_limit(
+        _guardrail_cell(frame, "parquet files per table", "parquet files")
+    )
+    row_group_limit = _parse_limit(
+        _guardrail_cell(frame, "row groups per table", "row groups")
+    )
+    rows_col = None
+    for col in frame.columns:
+        flat = _flatten_column_name(col)
+        if "rows per table" in flat or (flat.endswith("rows") and "table" in flat):
+            rows_col = flat
+            break
+    row_count_limit = _rows_limit_from_cell(
+        _guardrail_cell(frame, "rows per table", "rows per table (millions)"),
+        rows_col,
+    )
+    model_size_gb = _parse_limit(
+        _guardrail_cell(frame, "max model size", "max model size on disk")
+    )
+    note = None
+    if lookup_sku and str(lookup_sku).upper() != str(sku).strip().upper():
+        note = f"guardrails from {lookup_sku} (capacity SKU {sku})"
     return {
         "parquet_files_limit": parquet_limit,
         "row_groups_limit": row_group_limit,
-        "row_count_limit": None if rows_millions is None else rows_millions * 1_000_000,
+        "row_count_limit": row_count_limit,
         "model_size_limit_bytes": None if model_size_gb is None else model_size_gb * 1024**3,
+        "lookup_sku": lookup_sku,
+        "note": note,
     }
-
-
-class SourceStatsCache:
-    """Cache lakehouse stats and Delta commit times across tables/models."""
-
-    def __init__(self) -> None:
-        self._tables: dict[tuple[str, str], pd.DataFrame | None] = {}
-        self._commits: dict[tuple[str, str, str, str], datetime | None] = {}
-
-    def lakehouse_tables(self, lakehouse: str, workspace: str) -> pd.DataFrame | None:
-        key = (_normalize_name(workspace), _normalize_name(lakehouse))
-        if key not in self._tables:
-            try:
-                self._tables[key] = get_lakehouse_tables(
-                    lakehouse=lakehouse,
-                    workspace=workspace,
-                    extended=True,
-                    count_rows=True,
-                )
-            except Exception as exc:
-                print(
-                    f"  get_lakehouse_tables failed for '{lakehouse}' "
-                    f"in '{workspace}': {exc}"
-                )
-                self._tables[key] = None
-        return self._tables[key]
-
-    def last_commit(
-        self,
-        lakehouse: str,
-        workspace: str,
-        schema_name: str | None,
-        table_name: str,
-        location: str | None,
-    ) -> datetime | None:
-        key = (
-            _normalize_name(workspace),
-            _normalize_name(lakehouse),
-            _normalize_name(schema_name or "dbo"),
-            _normalize_name(table_name),
-        )
-        if key not in self._commits:
-            self._commits[key] = _delta_last_commit(
-                schema_name=schema_name,
-                table_name=table_name,
-                location=location,
-            )
-        return self._commits[key]
 
 
 def _try_spark() -> Any:
@@ -439,56 +598,331 @@ def _try_spark() -> Any:
         return None
 
 
-def _delta_last_commit(
+def _resolve_workspace_lakehouse_ids(
+    lakehouse: str | None, workspace: str | None
+) -> tuple[str | None, str | None]:
+    """Return (workspace_id, lakehouse_id)."""
+    workspace_id = str(workspace).strip() if workspace and _is_uuid(workspace) else None
+    lakehouse_id = str(lakehouse).strip() if lakehouse and _is_uuid(lakehouse) else None
+    if workspace_id and lakehouse_id:
+        return workspace_id, lakehouse_id
+    try:
+        from sempy_labs._helper_functions import (
+            resolve_lakehouse_name_and_id,
+            resolve_workspace_name_and_id,
+        )
+
+        _ws_name, ws_id = resolve_workspace_name_and_id(workspace)
+        _lh_name, lh_id = resolve_lakehouse_name_and_id(lakehouse, ws_id)
+        return str(ws_id), str(lh_id)
+    except Exception:
+        pass
+    if workspace_id and lakehouse:
+        try:
+            items = fabric.list_items(type="Lakehouse", workspace=workspace_id)
+            name_col = _pick_column(items, "Display Name", "Name")
+            id_col = _pick_column(items, "Id", "Item Id")
+            if name_col and id_col:
+                wanted = _normalize_name(lakehouse)
+                for _, row in items.iterrows():
+                    if _normalize_name(row[name_col]) == wanted:
+                        return workspace_id, str(row[id_col])
+        except Exception:
+            pass
+    return workspace_id, lakehouse_id
+
+
+def _onelake_table_paths(
+    workspace_id: str | None,
+    lakehouse_id: str | None,
     schema_name: str | None,
     table_name: str,
-    location: str | None,
-) -> datetime | None:
-    """Latest Delta commit timestamp from Spark history or deltalake."""
+) -> list[str]:
+    if not workspace_id or not lakehouse_id or not table_name:
+        return []
+    schema = (schema_name or "").strip() or None
+    paths: list[str] = []
+    try:
+        from sempy_labs._helper_functions import create_abfss_path
+
+        if schema and schema.lower() not in {"dbo"}:
+            paths.append(
+                create_abfss_path(lakehouse_id, workspace_id, table_name, schema)
+            )
+        else:
+            paths.append(create_abfss_path(lakehouse_id, workspace_id, table_name, None))
+            if schema and schema.lower() == "dbo":
+                paths.append(
+                    create_abfss_path(lakehouse_id, workspace_id, table_name, "dbo")
+                )
+    except Exception:
+        base = f"abfss://{workspace_id}@{ONELAKE_DFS_HOST}/{lakehouse_id}/Tables"
+        if schema and schema.lower() not in {"dbo"}:
+            paths.append(f"{base}/{schema}/{table_name}")
+        else:
+            paths.append(f"{base}/{table_name}")
+            if schema and schema.lower() == "dbo":
+                paths.append(f"{base}/dbo/{table_name}")
+    # Preserve order, drop duplicates.
+    unique: list[str] = []
+    for path in paths:
+        if path and path not in unique:
+            unique.append(path)
+    return unique
+
+
+def _delta_ident(path: str) -> str:
+    escaped = path.replace("`", "``")
+    return f"delta.`{escaped}`"
+
+
+def _spark_delta_table(spark: Any, path: str) -> Any:
+    try:
+        from delta.tables import DeltaTable
+
+        return DeltaTable.forPath(spark, path)
+    except Exception:
+        try:
+            from pyspark.sql.delta.tables import DeltaTable
+
+            return DeltaTable.forPath(spark, path)
+        except Exception:
+            return None
+
+
+def _num_records_from_deltalake(path: str) -> int | None:
+    try:
+        from deltalake import DeltaTable
+
+        actions = DeltaTable(path).get_add_actions(flatten=True)
+        if actions is None:
+            return None
+        if hasattr(actions, "column_names") and "num_records" in list(actions.column_names):
+            total = actions["num_records"].sum()
+            if hasattr(total, "as_py"):
+                total = total.as_py()
+            return _as_optional_int(total)
+        if hasattr(actions, "to_pandas"):
+            frame = actions.to_pandas()
+            if "num_records" in frame.columns:
+                return _as_optional_int(frame["num_records"].sum())
+    except Exception:
+        return None
+    return None
+
+
+def _delta_stats_from_path(path: str) -> dict[str, Any]:
+    """Read-only Delta metadata for one abfss/table path (no full table scan)."""
+    result: dict[str, Any] = {
+        "parquet_files": None,
+        "row_groups": None,
+        "row_count": None,
+        "table_size_bytes": None,
+        "last_commit": None,
+        "path": path,
+        "error": None,
+        "notes": [],
+    }
     spark = _try_spark()
-    candidates: list[str] = []
-    if location:
-        candidates.append(f"delta.`{location}`")
-    quoted_table = f"`{table_name}`"
-    if schema_name:
-        candidates.append(f"`{schema_name}`.{quoted_table}")
-    candidates.append(quoted_table)
+    detail_payload: dict[str, Any] = {}
+    history_errors: list[str] = []
 
     if spark is not None:
-        for ident in candidates:
+        ident = _delta_ident(path)
+        dt = _spark_delta_table(spark, path)
+        try:
+            if dt is not None:
+                hist = dt.history(1).collect()
+                if hist:
+                    payload = hist[0].asDict() if hasattr(hist[0], "asDict") else dict(hist[0])
+                    result["last_commit"] = _to_utc_datetime(payload.get("timestamp"))
+        except Exception as exc:
+            history_errors.append(f"DeltaTable.history failed: {exc}")
+        if result["last_commit"] is None:
             try:
                 history = spark.sql(f"DESCRIBE HISTORY {ident}")
                 if "timestamp" in history.columns and history.take(1):
                     ts = history.orderBy(history["timestamp"].desc()).first()["timestamp"]
-                    parsed = _to_utc_datetime(ts)
-                    if parsed is not None:
-                        return parsed
-            except Exception:
-                pass
-            try:
-                detail = spark.sql(f"DESCRIBE DETAIL {ident}").first()
-                if detail is not None:
-                    payload = detail.asDict() if hasattr(detail, "asDict") else {}
-                    parsed = _to_utc_datetime(
-                        payload.get("lastModified") or payload.get("createdAt")
+                    result["last_commit"] = _to_utc_datetime(ts)
+            except Exception as exc:
+                history_errors.append(f"DESCRIBE HISTORY failed: {exc}")
+        try:
+            if dt is not None:
+                detail_row = dt.detail().collect()[0]
+                detail_payload = (
+                    detail_row.asDict() if hasattr(detail_row, "asDict") else dict(detail_row)
+                )
+            else:
+                detail_row = spark.sql(f"DESCRIBE DETAIL {ident}").first()
+                if detail_row is not None:
+                    detail_payload = (
+                        detail_row.asDict() if hasattr(detail_row, "asDict") else dict(detail_row)
                     )
-                    if parsed is not None:
-                        return parsed
-            except Exception:
-                pass
+        except Exception as exc:
+            history_errors.append(f"Delta detail failed: {exc}")
+        if detail_payload:
+            result["parquet_files"] = _as_optional_int(
+                detail_payload.get("numFiles") or detail_payload.get("num_files")
+            )
+            result["table_size_bytes"] = _as_optional_int(
+                detail_payload.get("sizeInBytes") or detail_payload.get("size_in_bytes")
+            )
+            if result["last_commit"] is None:
+                result["last_commit"] = _to_utc_datetime(
+                    detail_payload.get("lastModified") or detail_payload.get("createdAt")
+                )
+            stats = detail_payload.get("statistics") or detail_payload.get("stats")
+            if isinstance(stats, dict):
+                result["row_count"] = _as_optional_int(
+                    stats.get("numRows") or stats.get("numRecords") or stats.get("rowCount")
+                )
+            elif isinstance(stats, str) and stats.strip():
+                try:
+                    import json
 
-    if location:
+                    parsed = json.loads(stats)
+                    result["row_count"] = _as_optional_int(
+                        parsed.get("numRows") or parsed.get("numRecords")
+                    )
+                except Exception:
+                    pass
+
+    if result["last_commit"] is None or result["row_count"] is None:
         try:
             from deltalake import DeltaTable
 
-            history = DeltaTable(location).history(limit=1)
-            if history:
-                parsed = _to_utc_datetime(history[0].get("timestamp"))
-                if parsed is not None:
-                    return parsed
-        except Exception:
-            pass
-    return None
+            rust_table = DeltaTable(path)
+            if result["last_commit"] is None:
+                history = rust_table.history(limit=1)
+                if history:
+                    result["last_commit"] = _to_utc_datetime(history[0].get("timestamp"))
+            if result["row_count"] is None:
+                result["row_count"] = _num_records_from_deltalake(path)
+            if result["parquet_files"] is None:
+                try:
+                    result["parquet_files"] = len(rust_table.files())
+                except Exception:
+                    pass
+        except Exception as exc:
+            if spark is None:
+                history_errors.append(f"deltalake open failed: {exc}")
+
+    notes: list[str] = []
+    if result["row_groups"] is None:
+        notes.append("row groups not in Delta log metadata")
+    if result["row_count"] is None:
+        notes.append("row count not in Delta log metadata; skipped full scan")
+    if result["last_commit"] is None and spark is None:
+        result["error"] = "Spark unavailable and Delta history could not be read"
+        notes.append(result["error"])
+    elif result["last_commit"] is None:
+        result["error"] = history_errors[-1] if history_errors else "latest Delta commit could not be read"
+        notes.append(result["error"])
+    result["notes"] = notes
+    return result
+
+
+class SourceStatsCache:
+    """Cache lakehouse listings and per-table Delta metadata."""
+
+    def __init__(self) -> None:
+        self._tables: dict[tuple[str, str], pd.DataFrame | None] = {}
+        self._table_errors: dict[tuple[str, str], str] = {}
+        self._delta: dict[str, dict[str, Any]] = {}
+
+    def lakehouse_tables(self, lakehouse: str, workspace: str) -> pd.DataFrame | None:
+        key = (_normalize_name(workspace), _normalize_name(lakehouse))
+        if key in self._tables:
+            return self._tables[key]
+        try:
+            self._tables[key] = get_lakehouse_tables(
+                lakehouse=lakehouse,
+                workspace=workspace,
+                extended=True,
+                count_rows=True,
+            )
+            return self._tables[key]
+        except Exception as exc:
+            message = str(exc)
+            print(
+                f"  get_lakehouse_tables(extended=True) failed for '{lakehouse}' "
+                f"in '{workspace}': {message}"
+            )
+            print("  Retrying get_lakehouse_tables(extended=False) for table list only.")
+            try:
+                self._tables[key] = get_lakehouse_tables(
+                    lakehouse=lakehouse,
+                    workspace=workspace,
+                    extended=False,
+                    count_rows=False,
+                )
+                self._table_errors[key] = (
+                    f"lakehouse stats lookup failed: {message}; retried without extended stats"
+                )
+            except Exception as exc2:
+                print(
+                    f"  get_lakehouse_tables(extended=False) failed for '{lakehouse}' "
+                    f"in '{workspace}': {exc2}"
+                )
+                self._tables[key] = None
+                self._table_errors[key] = (
+                    f"lakehouse stats lookup failed: {message}; list retry: {exc2}"
+                )
+        return self._tables[key]
+
+    def listing_note(self, lakehouse: str, workspace: str) -> str | None:
+        key = (_normalize_name(workspace), _normalize_name(lakehouse))
+        return self._table_errors.get(key)
+
+    def delta_stats(
+        self,
+        *,
+        workspace_id: str | None,
+        lakehouse_id: str | None,
+        schema_name: str | None,
+        table_name: str,
+        location: str | None,
+    ) -> dict[str, Any]:
+        paths: list[str] = []
+        if location and not (isinstance(location, float) and pd.isna(location)):
+            paths.append(str(location))
+        paths.extend(
+            _onelake_table_paths(workspace_id, lakehouse_id, schema_name, table_name)
+        )
+        unique_paths: list[str] = []
+        for path in paths:
+            if path and path not in unique_paths:
+                unique_paths.append(path)
+        if not unique_paths:
+            return {
+                "parquet_files": None,
+                "row_groups": None,
+                "row_count": None,
+                "table_size_bytes": None,
+                "last_commit": None,
+                "path": None,
+                "error": "no OneLake abfss path for Delta history",
+                "notes": ["could not construct OneLake table path"],
+            }
+
+        last: dict[str, Any] | None = None
+        for path in unique_paths:
+            if path not in self._delta:
+                self._delta[path] = _delta_stats_from_path(path)
+            stats = self._delta[path]
+            last = stats
+            if stats.get("last_commit") is not None or stats.get("parquet_files") is not None:
+                return stats
+        return last or {
+            "parquet_files": None,
+            "row_groups": None,
+            "row_count": None,
+            "table_size_bytes": None,
+            "last_commit": None,
+            "path": unique_paths[0],
+            "error": "latest Delta commit could not be read",
+            "notes": [],
+        }
 
 
 def _match_lakehouse_row(
@@ -648,6 +1082,7 @@ def _error_row(
             "guardrail_status": "ERROR",
             "framing_status": "ERROR",
             "error_message": error_message,
+            "note": error_message,
             "checked_at_utc": checked_at,
         }
     )
@@ -707,8 +1142,10 @@ def inspect_model(
             source = _resolve_source(source_info.get("expression_name"), sources)
             source_type = source.get("itemType")
             source_item = source.get("itemName") or source.get("itemId")
+            source_item_id = source.get("itemId")
             source_workspace = source.get("workspaceName")
-            source_workspace_ref = source.get("workspaceId") or source.get("workspaceName")
+            source_workspace_id = source.get("workspaceId")
+            source_workspace_ref = source_workspace_id or source.get("workspaceName")
             uses_sql_endpoint = source.get("usesSqlEndpoint")
             source_schema = source_info.get("source_schema")
             source_table = source_info.get("source_table") or table_name
@@ -722,9 +1159,17 @@ def inspect_model(
             row_count = parquet_files = row_groups = table_size_bytes = None
             location = None
             delta_commit = None
+            listing_note = None
+            delta_stats: dict[str, Any] = {}
+            notes: list[Any] = [limits.get("note")]
 
             if is_direct_lake and source_type == "Lakehouse" and source_item and source_workspace_ref:
-                lh_tables = stats_cache.lakehouse_tables(str(source_item), str(source_workspace_ref))
+                lh_tables = stats_cache.lakehouse_tables(
+                    str(source_item), str(source_workspace_ref)
+                )
+                listing_note = stats_cache.listing_note(
+                    str(source_item), str(source_workspace_ref)
+                )
                 lh_row = _match_lakehouse_row(lh_tables, source_schema, source_table)
                 if lh_row is not None:
                     row_count = _as_optional_int(_first_present(lh_row, "Row Count"))
@@ -734,12 +1179,33 @@ def inspect_model(
                     location = _first_present(lh_row, "Location")
                     if location is not None and pd.isna(location):
                         location = None
-                delta_commit = stats_cache.last_commit(
-                    lakehouse=str(source_item),
-                    workspace=str(source_workspace_ref),
+                ws_id, lh_id = _resolve_workspace_lakehouse_ids(
+                    str(source_item_id or source_item),
+                    str(source_workspace_id or source_workspace_ref),
+                )
+                delta_stats = stats_cache.delta_stats(
+                    workspace_id=ws_id or (
+                        str(source_workspace_id) if source_workspace_id else None
+                    ),
+                    lakehouse_id=lh_id or (
+                        str(source_item_id) if source_item_id else None
+                    ),
                     schema_name=source_schema,
                     table_name=str(source_table),
                     location=None if location is None else str(location),
+                )
+                if parquet_files is None:
+                    parquet_files = _as_optional_int(delta_stats.get("parquet_files"))
+                if row_groups is None:
+                    row_groups = _as_optional_int(delta_stats.get("row_groups"))
+                if row_count is None:
+                    row_count = _as_optional_int(delta_stats.get("row_count"))
+                if table_size_bytes is None:
+                    table_size_bytes = _as_optional_int(delta_stats.get("table_size_bytes"))
+                delta_commit = delta_stats.get("last_commit")
+            elif is_direct_lake:
+                notes.append(
+                    "Direct Lake source is not a Lakehouse or source ids are missing"
                 )
 
             parquet_pct = _usage_pct(parquet_files, limits.get("parquet_files_limit"))
@@ -753,6 +1219,36 @@ def inspect_model(
                 )
             else:
                 guardrail_status = "N/A"
+
+            framing_status = _framing_status(
+                reason_id, last_reframe, delta_commit, is_direct_lake
+            )
+            if is_direct_lake:
+                if listing_note and (
+                    parquet_files is None or row_count is None or row_groups is None
+                ):
+                    notes.append(listing_note)
+                if parquet_files is None and row_count is None and row_groups is None:
+                    notes.append(delta_stats.get("error"))
+                if row_groups is None and (parquet_files is not None or row_count is not None):
+                    notes.append("row groups not in Delta log metadata")
+                if framing_status == "UNKNOWN":
+                    if last_reframe is None:
+                        notes.append("last reframe time is missing")
+                    if delta_commit is None:
+                        notes.append(
+                            delta_stats.get("error")
+                            or "latest Delta commit could not be read from OneLake path"
+                        )
+                for extra in delta_stats.get("notes") or []:
+                    if extra and "row groups not in Delta log metadata" in str(extra):
+                        if row_groups is None:
+                            notes.append(extra)
+                    elif extra and "row count not in Delta log metadata" in str(extra):
+                        if row_count is None:
+                            notes.append(extra)
+                    elif extra:
+                        notes.append(extra)
 
             rows.append(
                 {
@@ -788,10 +1284,9 @@ def inspect_model(
                     "guardrail_status": guardrail_status,
                     "last_reframe_utc": last_reframe,
                     "delta_last_commit_utc": delta_commit,
-                    "framing_status": _framing_status(
-                        reason_id, last_reframe, delta_commit, is_direct_lake
-                    ),
+                    "framing_status": framing_status,
                     "error_message": None,
+                    "note": _join_notes(*notes),
                     "checked_at_utc": checked_at,
                 }
             )
@@ -799,7 +1294,26 @@ def inspect_model(
     return rows
 
 
-def print_summary(report_df: pd.DataFrame) -> None:
+def _unique_notes(series: pd.Series, limit: int = 4) -> list[str]:
+    values: list[str] = []
+    if series is None:
+        return values
+    for raw in series.dropna().tolist():
+        text = str(raw).strip()
+        if text and text not in values:
+            values.append(text)
+        if len(values) >= limit:
+            break
+    return values
+
+
+def print_summary(
+    report_df: pd.DataFrame,
+    *,
+    lxml_ok: bool = True,
+    spark_ok: bool = True,
+    lakehouse_ok: bool = True,
+) -> None:
     print("\n=== Direct Lake fallback & framing check ===")
     if report_df.empty:
         print("No Direct Lake tables were found.")
@@ -832,11 +1346,37 @@ def print_summary(report_df: pd.DataFrame) -> None:
         f"framing {not_eval_framing}"
     )
     if not_eval_guardrails or not_eval_framing:
-        print(
-            "Hint: install lxml (`%pip install semantic-link-labs lxml --q`) "
-            "and attach the source lakehouse as the notebook default lakehouse "
-            "so SKU guardrails and Delta commit timestamps can be evaluated."
-        )
+        hints: list[str] = []
+        if not lxml_ok:
+            hints.append(
+                "install lxml (`%pip install semantic-link-labs lxml --q`)"
+            )
+        if not spark_ok:
+            hints.append(
+                "Spark is unavailable; attach a lakehouse so Delta history can be read"
+            )
+        elif not lakehouse_ok:
+            hints.append(
+                "attach the source lakehouse as the notebook default lakehouse"
+            )
+        note_col = "note" if "note" in report_df.columns else None
+        if note_col:
+            if not_eval_guardrails:
+                guardrail_notes = _unique_notes(
+                    report_df.loc[
+                        report_df["guardrail_status"] == "UNKNOWN", note_col
+                    ]
+                )
+                if guardrail_notes:
+                    hints.append("guardrails: " + " | ".join(guardrail_notes))
+            if not_eval_framing:
+                framing_notes = _unique_notes(
+                    report_df.loc[report_df["framing_status"] == "UNKNOWN", note_col]
+                )
+                if framing_notes:
+                    hints.append("framing: " + " | ".join(framing_notes))
+        if hints:
+            print("Hint: " + " | ".join(hints))
 
     preview_cols = [
         "workspace_name",
@@ -849,6 +1389,7 @@ def print_summary(report_df: pd.DataFrame) -> None:
         "row_count_usage_pct",
         "guardrail_status",
         "framing_status",
+        "note",
     ]
     present = [col for col in preview_cols if col in report_df.columns]
     try:
@@ -884,7 +1425,9 @@ def run_check(config: CheckConfig | None = None) -> pd.DataFrame:
         raise ValueError("critical_pct must be greater than or equal to warn_pct.")
 
     checked_at = _now_utc()
-    _warn_if_lxml_missing()
+    lxml_ok = _warn_if_lxml_missing()
+    spark_ok = _try_spark() is not None
+    lakehouse_ok = _is_lakehouse_attached()
     print(
         f"Starting Direct Lake fallback & framing check at {checked_at.isoformat()}; "
         f"warn_pct={cfg.warn_pct}; critical_pct={cfg.critical_pct}; "
@@ -894,13 +1437,15 @@ def run_check(config: CheckConfig | None = None) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
     stats_cache = SourceStatsCache()
     sku_cache: dict[str, str | None] = {}
-    limit_cache: dict[str, dict[str, int | None]] = {}
+    limit_cache: dict[str, dict[str, Any]] = {}
 
     workspaces = resolve_workspace_targets(cfg)
     if not workspaces:
         print("No workspaces could be resolved.")
         report_df = empty_report()
-        print_summary(report_df)
+        print_summary(
+            report_df, lxml_ok=lxml_ok, spark_ok=spark_ok, lakehouse_ok=lakehouse_ok
+        )
         return report_df
 
     for workspace_name, workspace_id in workspaces:
@@ -915,7 +1460,13 @@ def run_check(config: CheckConfig | None = None) -> pd.DataFrame:
         if sku not in limit_cache:
             limit_cache[sku or ""] = _guardrail_limits_from_sku(sku)
         limits = limit_cache[sku or ""]
-        print(f"  Capacity SKU: {sku or 'unknown'}")
+        lookup_sku = limits.get("lookup_sku")
+        if sku and lookup_sku and str(lookup_sku).upper() != str(sku).strip().upper():
+            print(f"  Capacity SKU: {sku} (guardrails from {lookup_sku})")
+        elif sku and limits.get("parquet_files_limit") is None and limits.get("note"):
+            print(f"  Capacity SKU: {sku} ({limits.get('note')})")
+        else:
+            print(f"  Capacity SKU: {sku or 'unknown'}")
 
         try:
             models = list_workspace_models(workspace_id)
@@ -983,7 +1534,9 @@ def run_check(config: CheckConfig | None = None) -> pd.DataFrame:
                     raise
 
     report_df = pd.DataFrame(rows, columns=RESULT_COLUMNS) if rows else empty_report()
-    print_summary(report_df)
+    print_summary(
+        report_df, lxml_ok=lxml_ok, spark_ok=spark_ok, lakehouse_ok=lakehouse_ok
+    )
     write_report(report_df, cfg)
     return report_df
 
