@@ -1,6 +1,6 @@
 # Automated Delta Table Maintenance (OPTIMIZE, V-Order & VACUUM) in Microsoft Fabric
 
-> **Kurzbeschreibung (DE):** Automatisierte Wartung von Delta-Tabellen in Microsoft Fabric Lakehouses mit OPTIMIZE, V-Order und sicherem VACUUM – inkl. informativem Dry-Run (OPTIMIZE-Empfehlung, korrekte VACUUM-Dateizahlen) und strukturiertem Metrik-Log für stabile Direct-Lake-Performance.
+> **Kurzbeschreibung (DE):** Automatisierte Wartung von Delta-Tabellen in Microsoft Fabric Lakehouses mit OPTIMIZE, V-Order und sicherem VACUUM – inkl. informativem Dry-Run (OPTIMIZE-Empfehlung, VACUUM nur für Datendateien) und strukturiertem Metrik-Log für stabile Direct-Lake-Performance.
 
 ![Automated Delta table maintenance pipeline in Microsoft Fabric](./diagram.png)
 
@@ -16,8 +16,8 @@ This snippet is a single Fabric PySpark script that:
 2. Applies include/exclude filters and production-safe defaults (`dry_run=True`, `vacuum_retention_hours=168`).
 3. Compacts files with `OPTIMIZE` and, when enabled, rewrites them with V-Order (`OPTIMIZE … VORDER`) so Direct Lake scans VertiPaq-aligned Parquet.
 4. Cleans unreferenced files with `VACUUM … RETAIN <hours> HOURS` after the 168-hour safety check.
-5. In dry-run, pre-checks each table with `DESCRIBE DETAIL` (file count, size, average file size, OPTIMIZE recommendation) and runs `VACUUM … DRY RUN` to count candidate files (and bytes when the result includes sizes).
-6. Writes one metrics row per table and action to a Spark DataFrame (`summary_df`) and prints a summary. Readable names go in `table_name`; planned SQL goes in `planned_command`; `error_message` is reserved for real errors.
+5. In dry-run, pre-checks each table with `DESCRIBE DETAIL` (file count, size, average file size, OPTIMIZE recommendation) and runs `VACUUM … DRY RUN` to count stale **data files** (not the OneLake `metadata` folder or other directories). `bytes_removed` is summed from Hadoop file sizes when that lookup works.
+6. Writes one metrics row per table and action to a Spark DataFrame (`summary_df`) and prints a summary. Readable names go in `table_name`; planned SQL goes in `planned_command`; excluded VACUUM paths go in `vacuum_note`; `error_message` is reserved for real errors.
 
 The script is intended to run after ingestion, not in the write path.
 
@@ -85,7 +85,8 @@ V-Order reorganizes Parquet (row groups, encoding, compression) for faster reads
 `dry_run=True` (the default) does not compact or delete data.
 
 - **OPTIMIZE** is not executed. The script reads `DESCRIBE DETAIL` (`numFiles`, `sizeInBytes`, average file size) and sets `recommended` / `recommend_reason` when there are many files and the average size is below `optimize_target_file_bytes`. Exact small-file counts are included only when Detail already provides them — the pre-check does not list files in OneLake.
-- **VACUUM** runs `VACUUM … DRY RUN`. File counts come from the listed file paths (one row per path in Delta Lake), a nested list of paths, or a `Found N files` summary row — not from a dummy single-row result. `bytes_removed` is filled when the result includes sizes.
+- **VACUUM** runs `VACUUM … DRY RUN` and counts **data files** only. The table root, `_delta_log` paths, and directory entries (checked with Hadoop `isFile`, with a path-based fallback) are excluded. On Fabric, DRY RUN can list the OneLake/Iceberg `metadata` folder as a single path even when no data files would be deleted — review `vacuum_note` (count and an example path) before a live run. `bytes_removed` is the Hadoop file-size sum for counted files, or null with a note if that lookup fails.
 - Planned SQL is stored in `planned_command`. `error_message` stays empty unless a command actually failed.
+- The printed summary shows every row (or says how many were hidden) instead of Spark’s default 20-row cap.
 
 Use dry-run to validate table discovery, filters, OPTIMIZE recommendations, and expected VACUUM volume before a live run.

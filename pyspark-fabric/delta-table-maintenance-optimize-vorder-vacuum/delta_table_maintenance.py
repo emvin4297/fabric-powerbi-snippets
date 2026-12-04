@@ -52,6 +52,10 @@ _BYTES_METRIC_KEYS = (
     "deletedBytes",
     "totalSize",
 )
+# Directory names VACUUM DRY RUN may list that are not stale Delta data files.
+# On Fabric, DRY RUN can return the OneLake/Iceberg `metadata` folder.
+_NON_DATA_DIR_NAMES = frozenset({"metadata", "_delta_log", "_symlink_format_manifest"})
+_DATA_FILE_EXTENSIONS = (".parquet", ".bin")
 
 
 @dataclass(frozen=True)
@@ -103,8 +107,16 @@ class MaintenanceResult:
     recommended: bool | None = None
     recommend_reason: str | None = None
     planned_command: str | None = None
+    vacuum_note: str | None = None
     duration_seconds: float = 0.0
     error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class VacuumParseResult:
+    files_removed: int | None
+    bytes_removed: int | None
+    vacuum_note: str | None = None
 
 
 def quote_ident(name: str) -> str:
@@ -281,8 +293,8 @@ def _first_matching_column(colmap: dict[str, str], names: tuple[str, ...]) -> st
     return None
 
 
-def looks_like_file_path(value: str | None, table_location: str | None = None) -> bool:
-    """True when a VACUUM result cell looks like a data file or directory path."""
+def looks_like_storage_path(value: str | None) -> bool:
+    """True when a VACUUM result cell looks like a storage URI or filesystem path."""
     if not value or not isinstance(value, str):
         return False
     text = value.strip()
@@ -293,17 +305,42 @@ def looks_like_file_path(value: str | None, table_location: str | None = None) -
         return False
     if "would run:" in lowered:
         return False
-    normalized = _normalize_location(text)
-    location = _normalize_location(table_location)
-    if location and normalized == location:
-        return False
     return bool(
         "/" in text
         or "\\" in text
         or lowered.startswith(("abfss:", "abfs:", "file:", "wasbs:", "s3a:", "hdfs:", "dbfs:"))
-        or lowered.endswith((".parquet", ".bin"))
-        or "_delta_log" in lowered
+        or lowered.endswith(_DATA_FILE_EXTENSIONS)
     )
+
+
+def looks_like_data_file_name(path: str) -> bool:
+    """Cheap name check used when Hadoop isFile is unavailable."""
+    name = path.strip().rstrip("/").rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    return name.endswith(_DATA_FILE_EXTENSIONS) or ".parquet" in name
+
+
+def non_data_vacuum_path_reason(path: str, table_location: str | None = None) -> str | None:
+    """Return a reason when a listed path is not a stale Delta data file.
+
+    On Fabric, `VACUUM ... DRY RUN` can list the OneLake/Iceberg `metadata`
+    folder (a directory under the table location) even when no data files
+    would be deleted. Also drop the table root and `_delta_log` paths.
+    """
+    text = (path or "").strip()
+    if not text:
+        return "empty"
+    normalized = _normalize_location(text)
+    location = _normalize_location(table_location)
+    if location and normalized == location:
+        return "table root"
+    if text.endswith("/") or text.endswith("\\"):
+        return "directory"
+    segments = [part for part in normalized.replace("\\", "/").split("/") if part]
+    for segment in segments:
+        name = segment.split("?")[0]
+        if name in _NON_DATA_DIR_NAMES:
+            return f"{name} folder"
+    return None
 
 
 def parse_vacuum_summary_text(text: str | None) -> tuple[int | None, int | None]:
@@ -336,7 +373,7 @@ def count_files_in_vacuum_value(
             nested_files, nested_bytes = count_files_in_vacuum_value(item, table_location)
             if nested_files:
                 files += nested_files
-            elif looks_like_file_path(str(item), table_location):
+            elif looks_like_storage_path(str(item)):
                 files += 1
             if nested_bytes is not None:
                 bytes_total += nested_bytes
@@ -384,7 +421,7 @@ def count_files_in_vacuum_value(
         if parsed is not None and not isinstance(parsed, (int, float, str)):
             return count_files_in_vacuum_value(parsed, table_location)
         parts = [part.strip() for part in re.split(r"[\n\r;]+", value) if part.strip()]
-        paths = [part for part in parts if looks_like_file_path(part, table_location)]
+        paths = [part for part in parts if looks_like_storage_path(part)]
         if len(paths) > 1:
             return len(paths), None
         if len(paths) == 1:
@@ -421,65 +458,46 @@ def _sum_numeric_column(df: DataFrame, column: str) -> int | None:
     return int(value[0])
 
 
-def _count_vacuum_path_rows(
-    df: DataFrame,
-    path_column: str,
-    table_location: str | None,
-) -> int:
-    """Count DRY RUN rows that are file paths, not a summary or table-root row."""
-    path_col = F.col(path_column).cast("string")
-    trimmed = F.trim(path_col)
-    lowered = F.lower(trimmed)
-    is_summary = lowered.startswith("found ") | lowered.startswith("deleted ")
-    is_blank = path_col.isNull() | (trimmed == "")
-    looks_like_path = (
-        trimmed.contains("/")
-        | trimmed.contains("\\")
-        | lowered.startswith("abfss:")
-        | lowered.startswith("abfs:")
-        | lowered.startswith("file:")
-        | lowered.startswith("wasbs:")
-        | lowered.startswith("s3a:")
-        | lowered.startswith("hdfs:")
-        | lowered.startswith("dbfs:")
-        | lowered.endswith(".parquet")
-        | lowered.endswith(".bin")
-        | lowered.contains("_delta_log")
-    )
-    candidate = (~is_summary) & (~is_blank) & looks_like_path
-    location = _normalize_location(table_location)
-    if location:
-        normalized_path = F.lower(F.regexp_replace(trimmed, "/+$", ""))
-        candidate = candidate & (normalized_path != F.lit(location))
-    return int(df.filter(candidate).count())
+def _paths_from_cell(value: Any) -> list[str]:
+    """Flatten a VACUUM result cell into storage paths (ignore summary text)."""
+    if value is None:
+        return []
+    if hasattr(value, "asDict"):
+        value = value.asDict(recursive=True)
+    if isinstance(value, (list, tuple, set)):
+        paths: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                nested = item.get("path") or item.get("file") or item.get("value")
+                paths.extend(_paths_from_cell(nested if nested is not None else item))
+            else:
+                paths.extend(_paths_from_cell(item))
+        return paths
+    if isinstance(value, dict):
+        paths = []
+        for key in ("path", "paths", "files", "fileList", "deletedFiles", "value"):
+            if key in value:
+                paths.extend(_paths_from_cell(value[key]))
+        return paths
+    if isinstance(value, str):
+        if parse_vacuum_summary_text(value)[0] is not None:
+            return []
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            parsed = None
+        if parsed is not None and not isinstance(parsed, (int, float, str)):
+            return _paths_from_cell(parsed)
+        parts = [part.strip() for part in re.split(r"[\n\r;]+", value) if part.strip()]
+        return [part for part in parts if looks_like_storage_path(part)]
+    return []
 
 
-def parse_vacuum_result(
-    result_df: DataFrame | None,
-    *,
-    table_location: str | None = None,
-    dry_run: bool = True,
-) -> tuple[int | None, int | None]:
-    """Return (files_removed, bytes_removed) from VACUUM or VACUUM DRY RUN.
-
-    Delta Lake DRY RUN returns one row per candidate file path. Some runtimes
-    instead return a single summary row, a nested list of paths, or (for a live
-    VACUUM) only the table base path. Zero rows means nothing would be deleted.
-    Do not treat a single dummy/summary row as files_removed=1.
-    """
-    if result_df is None:
-        return None, None
-
+def collect_listed_vacuum_paths(result_df: DataFrame) -> list[str]:
+    """Collect every path VACUUM / DRY RUN listed in the result DataFrame."""
     colmap = _column_map(result_df)
     path_column = _first_matching_column(colmap, _PATH_COLUMN_NAMES)
-    size_column = _first_matching_column(colmap, _SIZE_COLUMN_NAMES)
-    count_column = _first_matching_column(colmap, _COUNT_COLUMN_NAMES)
-
-    sample = result_df.limit(2).collect()
-    if not sample:
-        return 0, 0 if size_column else None
-
-    bytes_from_column = _sum_numeric_column(result_df, size_column) if size_column else None
+    paths: list[str] = []
 
     array_file_columns = [
         field.name
@@ -487,63 +505,191 @@ def parse_vacuum_result(
         if isinstance(field.dataType, ArrayType)
         and field.name.lower() in {*_PATH_COLUMN_NAMES, "paths", "files", "deletedfiles"}
     ]
-    if array_file_columns:
-        size_expr = None
-        for name in array_file_columns:
-            next_expr = F.coalesce(F.size(F.col(name)), F.lit(0))
-            size_expr = next_expr if size_expr is None else size_expr + next_expr
-        total = result_df.select(size_expr.alias("_n")).agg(F.sum("_n")).first()
-        files = int(total[0] or 0) if total is not None else 0
-        return files, bytes_from_column
-
-    if len(sample) == 1:
-        row = sample[0]
-        payload = row.asDict(recursive=True)
-
-        for value in payload.values():
-            if isinstance(value, (int, float, bool)) or value is None:
-                continue
-            files, bytes_removed = count_files_in_vacuum_value(value, table_location)
-            if files is None:
-                continue
-            # A single table-root or status row must not count as one deleted file.
-            if files == 1 and isinstance(value, str) and not looks_like_file_path(
-                value, table_location
-            ):
-                continue
-            return files, bytes_removed if bytes_removed is not None else bytes_from_column
-
-        if "metrics" in payload:
-            metric_files, metric_bytes = count_files_in_vacuum_value(
-                payload.get("metrics"), table_location
-            )
-            if metric_files is not None:
-                return metric_files, metric_bytes if metric_bytes is not None else bytes_from_column
-
-        if count_column:
-            return _sum_numeric_column(result_df, count_column), bytes_from_column
-
-        if dry_run:
-            return 0, bytes_from_column if bytes_from_column is not None else 0
-        return None, None
 
     if path_column:
-        files = _count_vacuum_path_rows(result_df, path_column, table_location)
-        return files, bytes_from_column
+        for row in result_df.select(F.col(path_column).cast("string")).collect():
+            paths.extend(_paths_from_cell(row[0]))
+        return paths
+
+    if array_file_columns:
+        for row in result_df.select(*array_file_columns).collect():
+            for value in row:
+                paths.extend(_paths_from_cell(value))
+        return paths
+
+    for row in result_df.collect():
+        payload = row.asDict(recursive=True)
+        for value in payload.values():
+            paths.extend(_paths_from_cell(value))
+    return paths
+
+
+def hadoop_file_info(spark: SparkSession, path: str) -> tuple[bool | None, int | None]:
+    """Return (is_file, size_bytes) from the Hadoop FileSystem, or (None, None).
+
+    Uses spark._jvm and the Spark Hadoop configuration. Callers must treat
+    (None, None) as "unknown" and fall back to a path-based check.
+    """
+    try:
+        jvm = getattr(spark, "_jvm", None)
+        if jvm is None:
+            return None, None
+        hadoop_path = jvm.org.apache.hadoop.fs.Path(path)
+        sc = spark.sparkContext
+        jsc = getattr(sc, "_jsc", None)
+        if jsc is None:
+            return None, None
+        fs = hadoop_path.getFileSystem(jsc.hadoopConfiguration())
+        if not fs.exists(hadoop_path):
+            return None, None
+        status = fs.getFileStatus(hadoop_path)
+        is_file = bool(status.isFile())
+        size = int(status.getLen()) if is_file else None
+        return is_file, size
+    except Exception:
+        return None, None
+
+
+def classify_vacuum_paths(
+    spark: SparkSession | None,
+    paths: list[str],
+    table_location: str | None,
+) -> tuple[list[str], list[int | None], list[str]]:
+    """Split VACUUM-listed paths into data files vs excluded non-data paths.
+
+    Path-based rules drop the table root, `_delta_log`, and folders such as
+    `metadata`. Remaining paths are checked with Hadoop `isFile` when Spark
+    is available; directories are excluded. If the FS call fails, only names
+    that look like data files (`.parquet` / `.bin`) are counted.
+    """
+    data_files: list[str] = []
+    data_sizes: list[int | None] = []
+    excluded: list[str] = []
+
+    for raw in paths:
+        path = str(raw).strip()
+        if not path:
+            continue
+        if non_data_vacuum_path_reason(path, table_location):
+            excluded.append(path)
+            continue
+
+        is_file: bool | None = None
+        size: int | None = None
+        if spark is not None:
+            is_file, size = hadoop_file_info(spark, path)
+
+        if is_file is True:
+            data_files.append(path)
+            data_sizes.append(size)
+            continue
+        if is_file is False:
+            excluded.append(path)
+            continue
+        # Hadoop FS unavailable or path missing: cheap name fallback.
+        if looks_like_data_file_name(path):
+            data_files.append(path)
+            data_sizes.append(None)
+        else:
+            excluded.append(path)
+
+    return data_files, data_sizes, excluded
+
+
+def _vacuum_note(excluded: list[str], bytes_failed: bool) -> str | None:
+    parts: list[str] = []
+    if excluded:
+        example = excluded[0]
+        parts.append(f"Excluded {len(excluded)} non-data path(s) (e.g. {example}).")
+    if bytes_failed:
+        parts.append("bytes_removed unavailable (Hadoop FS size lookup failed).")
+    return " ".join(parts) or None
+
+
+def parse_vacuum_result(
+    result_df: DataFrame | None,
+    *,
+    spark: SparkSession | None = None,
+    table_location: str | None = None,
+    dry_run: bool = True,
+) -> VacuumParseResult:
+    """Return data-file counts from VACUUM or VACUUM DRY RUN.
+
+    Delta Lake DRY RUN lists one row per candidate path. On Fabric that list
+    can be a single OneLake `metadata` directory rather than stale data files.
+    Count only real data files; report excluded non-data paths in vacuum_note.
+    Zero listed paths means nothing would be deleted.
+    """
+    if result_df is None:
+        return VacuumParseResult(None, None)
+
+    colmap = _column_map(result_df)
+    size_column = _first_matching_column(colmap, _SIZE_COLUMN_NAMES)
+    count_column = _first_matching_column(colmap, _COUNT_COLUMN_NAMES)
+    bytes_from_column = _sum_numeric_column(result_df, size_column) if size_column else None
+
+    listed_paths = collect_listed_vacuum_paths(result_df)
+    if listed_paths:
+        if not dry_run:
+            only_root = all(
+                non_data_vacuum_path_reason(path, table_location) == "table root"
+                for path in listed_paths
+            )
+            if only_root:
+                return VacuumParseResult(
+                    None,
+                    None,
+                    "Live VACUUM result is the table location, not a deleted-file list.",
+                )
+
+        data_files, data_sizes, excluded = classify_vacuum_paths(
+            spark, listed_paths, table_location
+        )
+        files_removed = len(data_files)
+        bytes_failed = False
+        if files_removed == 0:
+            bytes_removed = 0
+        elif size_column is not None:
+            bytes_removed = bytes_from_column
+        elif all(size is not None for size in data_sizes):
+            bytes_removed = int(sum(size or 0 for size in data_sizes))
+        else:
+            bytes_removed = None
+            bytes_failed = True
+        return VacuumParseResult(
+            files_removed,
+            bytes_removed,
+            _vacuum_note(excluded, bytes_failed),
+        )
+
+    sample = result_df.limit(1).collect()
+    if not sample:
+        return VacuumParseResult(0, 0)
+
+    payload = sample[0].asDict(recursive=True)
+    for value in payload.values():
+        if isinstance(value, str):
+            summary_files, summary_bytes = parse_vacuum_summary_text(value)
+            if summary_files is not None:
+                return VacuumParseResult(
+                    summary_files,
+                    summary_bytes if summary_bytes is not None else bytes_from_column,
+                    "File count taken from the VACUUM summary message (no path list).",
+                )
 
     if count_column:
-        return _sum_numeric_column(result_df, count_column), bytes_from_column
+        return VacuumParseResult(_sum_numeric_column(result_df, count_column), bytes_from_column)
 
-    if "metrics" in colmap:
-        row = result_df.first()
-        if row is not None:
-            files, bytes_removed = count_files_in_vacuum_value(
-                row.asDict(recursive=True).get("metrics"), table_location
+    if "metrics" in payload:
+        files, bytes_removed = count_files_in_vacuum_value(payload.get("metrics"), table_location)
+        if files is not None:
+            return VacuumParseResult(
+                files, bytes_removed if bytes_removed is not None else bytes_from_column
             )
-            if files is not None:
-                return files, bytes_removed if bytes_removed is not None else bytes_from_column
 
-    return int(result_df.count()), bytes_from_column
+    if dry_run:
+        return VacuumParseResult(0, 0)
+    return VacuumParseResult(None, None)
 
 
 def describe_table_stats(spark: SparkSession, sql_name: str) -> TableFileStats:
@@ -771,27 +917,30 @@ def maintain_table(
             vacuum_df = run_sql(spark, vacuum_sql)
             if vacuum_df is not None:
                 vacuum_df = vacuum_df.cache()
-            files_removed, bytes_removed = parse_vacuum_result(
+            vacuum = parse_vacuum_result(
                 vacuum_df,
+                spark=spark,
                 table_location=stats.location,
                 dry_run=True,
             )
             print(
-                f"VACUUM dry-run: files_removed={files_removed}"
+                f"VACUUM dry-run: files_removed={vacuum.files_removed}"
                 + (
-                    f", bytes_removed={format_bytes(bytes_removed)}"
-                    if bytes_removed is not None
-                    else ""
+                    f", bytes_removed={format_bytes(vacuum.bytes_removed)}"
+                    if vacuum.bytes_removed is not None
+                    else ", bytes_removed=n/a"
                 )
+                + (f"; {vacuum.vacuum_note}" if vacuum.vacuum_note else "")
             )
             results.append(
                 MaintenanceResult(
                     table_name=display_name,
                     action="VACUUM",
                     status="dry_run",
-                    files_removed=files_removed,
-                    bytes_removed=bytes_removed,
+                    files_removed=vacuum.files_removed,
+                    bytes_removed=vacuum.bytes_removed,
                     planned_command=vacuum_live_sql,
+                    vacuum_note=vacuum.vacuum_note,
                     duration_seconds=round(time.perf_counter() - started, 3),
                 )
             )
@@ -842,8 +991,9 @@ def maintain_table(
         vacuum_df = run_sql(spark, vacuum_sql)
         if vacuum_df is not None:
             vacuum_df = vacuum_df.cache()
-        files_removed, bytes_removed = parse_vacuum_result(
+        vacuum = parse_vacuum_result(
             vacuum_df,
+            spark=spark,
             table_location=stats.location,
             dry_run=False,
         )
@@ -852,8 +1002,9 @@ def maintain_table(
                 table_name=display_name,
                 action="VACUUM",
                 status="success",
-                files_removed=files_removed,
-                bytes_removed=bytes_removed,
+                files_removed=vacuum.files_removed,
+                bytes_removed=vacuum.bytes_removed,
+                vacuum_note=vacuum.vacuum_note,
                 duration_seconds=round(time.perf_counter() - started, 3),
             )
         )
@@ -888,6 +1039,7 @@ SUMMARY_SCHEMA = T.StructType(
         T.StructField("files_removed", T.LongType(), True),
         T.StructField("bytes_removed", T.LongType(), True),
         T.StructField("planned_command", T.StringType(), True),
+        T.StructField("vacuum_note", T.StringType(), True),
         T.StructField("duration_seconds", T.DoubleType(), False),
         T.StructField("error_message", T.StringType(), True),
     ]
@@ -910,6 +1062,7 @@ def results_to_dataframe(spark: SparkSession, results: list[MaintenanceResult]) 
             files_removed=item.files_removed,
             bytes_removed=item.bytes_removed,
             planned_command=item.planned_command,
+            vacuum_note=item.vacuum_note,
             duration_seconds=float(item.duration_seconds),
             error_message=item.error_message,
         )
@@ -918,9 +1071,26 @@ def results_to_dataframe(spark: SparkSession, results: list[MaintenanceResult]) 
     return spark.createDataFrame(rows, schema=SUMMARY_SCHEMA)
 
 
+def _show_all_or_note_hidden(df: DataFrame, *, title: str, max_rows: int = 1000) -> None:
+    """Show a DataFrame without Spark's silent 20-row default cap."""
+    ordered = df
+    total_rows = int(ordered.count())
+    print(title)
+    if total_rows <= 0:
+        print("(0 rows)")
+        return
+    shown = min(total_rows, max_rows)
+    ordered.show(n=shown, truncate=False)
+    hidden = total_rows - shown
+    if hidden > 0:
+        print(f"... {hidden} more row(s) not shown (total {total_rows}).")
+    elif total_rows > 20:
+        print(f"(all {total_rows} row(s))")
+
+
 def print_summary(summary_df: DataFrame) -> None:
-    print("\n=== Delta table maintenance summary ===")
-    summary_df.orderBy("table_name", "action").show(truncate=False)
+    ordered = summary_df.orderBy("table_name", "action")
+    _show_all_or_note_hidden(ordered, title="\n=== Delta table maintenance summary ===")
 
     totals = (
         summary_df.groupBy("status")
@@ -933,8 +1103,7 @@ def print_summary(summary_df: DataFrame) -> None:
         )
         .orderBy("status")
     )
-    print("=== Totals by status ===")
-    totals.show(truncate=False)
+    _show_all_or_note_hidden(totals, title="=== Totals by status ===")
 
     if "recommended" in summary_df.columns:
         optimize_plan = (
@@ -945,8 +1114,7 @@ def print_summary(summary_df: DataFrame) -> None:
             .agg(F.count("*").alias("tables"))
             .orderBy("recommended")
         )
-        print("=== OPTIMIZE recommendation ===")
-        optimize_plan.show(truncate=False)
+        _show_all_or_note_hidden(optimize_plan, title="=== OPTIMIZE recommendation ===")
 
 
 def run_maintenance(config: MaintenanceConfig | None = None) -> DataFrame:
