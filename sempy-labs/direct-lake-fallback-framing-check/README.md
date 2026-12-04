@@ -29,8 +29,8 @@ The script does not refresh, reframe, or otherwise change semantic models.
 ## Prerequisites
 
 - A Microsoft Fabric workspace on a Fabric capacity that hosts at least one Direct Lake semantic model.
-- A Fabric **Python** notebook (Spark optional; Spark is used when present to read Delta history). Attach a Lakehouse if you want to write the result table, or if you prefer Spark SQL against default-lakehouse tables.
-- `%pip install semantic-link-labs` in a notebook cell before the script. Semantic Link (`sempy`) is already available in Fabric notebooks.
+- A Fabric **Python** notebook (Spark optional; Spark is used when present to read Delta history). Attach the **source lakehouse** as the notebook default lakehouse so Delta commit lookup (`DESCRIBE HISTORY`) can run; attach any lakehouse if you only want to write the result table.
+- `%pip install semantic-link-labs lxml --q` in a notebook cell before the script. Semantic Link (`sempy`) is already available in Fabric notebooks. `lxml` is required for SKU guardrail lookup (`get_directlake_guardrails_for_sku`) and lakehouse table stats (`get_lakehouse_tables`).
 - Permission to **read** the target workspaces, semantic models, and source Lakehouses (Member/Contributor, or equivalent XMLA read plus OneLake read). Listing models uses REST (`mode="rest"`) so XMLA ReadWrite is not required for discovery. TOM connections are opened with `readonly=True`.
 - Capacity visibility so `get_sku_size` can resolve the SKU; without it, guardrail percentages are reported as unknown.
 
@@ -57,11 +57,11 @@ CONFIG = CheckConfig(
 
 ### Run in a Fabric notebook
 
-1. Create a Python notebook in a workspace that can see the Direct Lake models.
-2. In the first cell run `%pip install semantic-link-labs --q`, then restart the kernel if prompted.
+1. Create a Python notebook in a workspace that can see the Direct Lake models. Attach the source lakehouse as the default lakehouse so framing can compare against the latest Delta commit.
+2. In the first cell run `%pip install semantic-link-labs lxml --q`, then restart the kernel if prompted.
 3. Paste or import `direct_lake_fallback_framing_check.py`.
 4. Set `workspaces` (and optional model filters / thresholds). Keep `write_output=False` for the first run.
-5. Run the notebook. Review `report_df` and the printed summary (fallback risk, WARN/CRITICAL guardrails, stale framing).
+5. Run the notebook. Review `report_df` and the printed summary (fallback risk, WARN/CRITICAL guardrails, stale framing, not evaluated).
 6. If you want a monitoring table, attach a Lakehouse, set `write_output=True`, and run again.
 
 ### Schedule in a Fabric pipeline
@@ -115,6 +115,7 @@ A table is **STALE** when the latest Delta commit is newer than the last success
 ### Limitations
 
 - Warehouse, mirrored, or SQL-endpoint-only sources may not expose Lakehouse Delta stats or history; guardrail and framing columns then stay empty (`UNKNOWN`).
+- Without `lxml`, `get_directlake_guardrails_for_sku` and `get_lakehouse_tables` fail and those columns stay `UNKNOWN`. Without the source lakehouse attached as default, Spark may not resolve Delta commit timestamps. The summary then reports `Not evaluated` instead of treating those rows as healthy.
 - `get_lakehouse_tables(..., count_rows=True)` can take several minutes on large Lakehouses because it opens Parquet footers and counts rows.
 - SKU lookup needs permission to read the workspace capacity. Trial or unrecognized SKUs may not match a guardrail row.
 - Timestamps are compared in UTC. Clock skew or timezone-naive Delta metadata can produce a false **STALE** flag; confirm with the fallback reason and Delta history before acting.

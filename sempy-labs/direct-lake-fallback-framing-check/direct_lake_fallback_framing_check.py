@@ -11,9 +11,9 @@ models in one or more workspaces, then reports per table:
 Defaults never modify semantic models. The only optional write is appending
 the result DataFrame to a Lakehouse Delta table for monitoring.
 
-Requires Semantic Link Labs in a Fabric notebook:
+Requires Semantic Link Labs and lxml in a Fabric notebook:
 
-    %pip install semantic-link-labs --q
+    %pip install semantic-link-labs lxml --q
 """
 
 from __future__ import annotations
@@ -108,6 +108,19 @@ CONFIG = CheckConfig(
     output_table="direct_lake_health",
     output_write_mode="append",
 )
+
+
+def _warn_if_lxml_missing() -> None:
+    """Non-fatal check: SKU guardrails and lakehouse stats need lxml."""
+    try:
+        import lxml  # noqa: F401
+    except ImportError:
+        print(
+            "Warning: optional dependency 'lxml' is not installed. "
+            "get_directlake_guardrails_for_sku and get_lakehouse_tables will fail, "
+            "so guardrail usage and lakehouse stats stay UNKNOWN. "
+            "Install with: %pip install semantic-link-labs lxml --q"
+        )
 
 
 def _now_utc() -> datetime:
@@ -807,11 +820,23 @@ def print_summary(report_df: pd.DataFrame) -> None:
         f"WARN: {(report_df['guardrail_status'] == 'WARN').sum()} | "
         f"CRITICAL: {(report_df['guardrail_status'] == 'CRITICAL').sum()}"
     )
+    not_eval_guardrails = int((report_df["guardrail_status"] == "UNKNOWN").sum())
+    not_eval_framing = int((report_df["framing_status"] == "UNKNOWN").sum())
     print(
         f"Stale framing: {(report_df['framing_status'] == 'STALE').sum()} | "
         f"Not framed: {(report_df['framing_status'] == 'NOT_FRAMED').sum()} | "
         f"Errors: {len(errors)}"
     )
+    print(
+        f"Not evaluated: guardrails {not_eval_guardrails} | "
+        f"framing {not_eval_framing}"
+    )
+    if not_eval_guardrails or not_eval_framing:
+        print(
+            "Hint: install lxml (`%pip install semantic-link-labs lxml --q`) "
+            "and attach the source lakehouse as the notebook default lakehouse "
+            "so SKU guardrails and Delta commit timestamps can be evaluated."
+        )
 
     preview_cols = [
         "workspace_name",
@@ -859,6 +884,7 @@ def run_check(config: CheckConfig | None = None) -> pd.DataFrame:
         raise ValueError("critical_pct must be greater than or equal to warn_pct.")
 
     checked_at = _now_utc()
+    _warn_if_lxml_missing()
     print(
         f"Starting Direct Lake fallback & framing check at {checked_at.isoformat()}; "
         f"warn_pct={cfg.warn_pct}; critical_pct={cfg.critical_pct}; "
