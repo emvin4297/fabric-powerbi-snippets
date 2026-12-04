@@ -21,7 +21,7 @@ This snippet is a single Fabric Python notebook script that:
 1. Discovers semantic models in one or more workspaces and keeps only models whose partitions are in Direct Lake mode (`sempy_labs.tom.connect_semantic_model`, read-only).
 2. Reads `DirectLakeBehavior` (Automatic / DirectLakeOnly / DirectQueryOnly) and calls `sempy_labs.directlake.check_fallback_reason` for the per-table DirectQuery fallback reason.
 3. Resolves the workspace SKU with `get_sku_size`, maps trial and Power BI aliases (for example `FTL64` → `F64`, `FT1`/`Trial` → `F64`, `P1` → `F64`), then looks up Direct Lake limits. Combined Learn cells such as `F64/FT1/P1` are split on `/`, `,`, and whitespace. If the live HTML / Semantic Link Labs table returns nothing, a documented static copy of the published guardrails is used (re-check [Fabric capacity requirements](https://learn.microsoft.com/en-us/fabric/fundamentals/direct-lake-overview#fabric-capacity-requirements)). Table stats come from the Delta log on OneLake (active `add` files, `add.stats` `numRecords`, parquet footers for row groups). Usage is **OK** / **WARN** (≥ 70%) / **CRITICAL** (≥ 90%).
-4. Compares each table’s last refresh/reframe time (`partition.RefreshedTime` / `model.LastProcessed`) with the latest Delta commit timestamp. Framing does **not** depend on `get_lakehouse_tables`: it uses Spark `DESCRIBE HISTORY` / `DeltaTable.history(1)` on the table’s OneLake path `abfss://<workspaceId>@onelake.dfs.fabric.microsoft.com/<lakehouseId>/Tables/<name>`. Flags **STALE** or **NOT_FRAMED**.
+4. Compares each table’s last refresh/reframe time (`partition.RefreshedTime` / `model.LastProcessed`) with the latest Delta commit timestamp. Framing does **not** depend on `get_lakehouse_tables`: it uses Spark `DESCRIBE HISTORY` / `DeltaTable.history(1)` on the table’s OneLake path `abfss://<workspaceId>@onelake.dfs.fabric.microsoft.com/<lakehouseId>/Tables/<name>`. The source must be the **Lakehouse item**, not its SQL analytics endpoint (the endpoint has no Delta log; views/RLS there can also force DirectQuery fallback). Flags **STALE** or **NOT_FRAMED**.
 5. Returns one tidy pandas DataFrame (one row per model and table), including a `note` column when a value is NULL/UNKNOWN, and prints a short summary. Optionally appends the result to a Lakehouse Delta table for monitoring.
 
 The script does not refresh, reframe, or otherwise change semantic models.
@@ -29,7 +29,7 @@ The script does not refresh, reframe, or otherwise change semantic models.
 ## Prerequisites
 
 - A Microsoft Fabric workspace on a Fabric capacity that hosts at least one Direct Lake semantic model.
-- A Fabric **Python** notebook (Spark optional; Spark is used when present to read Delta history). Attach the **source lakehouse** as the notebook default lakehouse so OneLake abfss reads (`DESCRIBE HISTORY` / `DeltaTable.forPath`) are authenticated; attach any lakehouse if you only want to write the result table.
+- A Fabric **Python** notebook (Spark optional; Spark is used when present to read Delta history). Attach the **source Lakehouse item** (not its SQL analytics endpoint) as the notebook default lakehouse so OneLake abfss reads (`DESCRIBE HISTORY` / `DeltaTable.forPath`) are authenticated; attach any lakehouse if you only want to write the result table.
 - `%pip install semantic-link-labs lxml --q` in a notebook cell before the script. Semantic Link (`sempy`) is already available in Fabric notebooks. `lxml` is required for SKU guardrail lookup (`pd.read_html` inside `get_direct_lake_guardrails`).
 - Permission to **read** the target workspaces, semantic models, and source Lakehouses (Member/Contributor, or equivalent XMLA read plus OneLake read). Listing models uses REST (`mode="rest"`) so XMLA ReadWrite is not required for discovery. TOM connections are opened with `readonly=True`.
 - Capacity visibility so `get_sku_size` can resolve the SKU. Fabric trial capacities report `FTL64` (F64-equivalent) or similar `FTL<n>` values; the script maps those (and `FT1`/`Trial`, `P1`–`P5`, `A`/`EM` where applicable) and matches them inside combined SKU cells (`F64/FT1/P1`). If the live table cannot be parsed, the static fallback for F2–F8192 is used and logged.
@@ -60,7 +60,7 @@ CONFIG = CheckConfig(
 
 ### Run in a Fabric notebook
 
-1. Create a Python notebook in a workspace that can see the Direct Lake models. Attach the source lakehouse as the default lakehouse so framing can compare against the latest Delta commit.
+1. Create a Python notebook in a workspace that can see the Direct Lake models. Attach the source **Lakehouse item** (not the SQL analytics endpoint) as the default lakehouse so framing can compare against the latest Delta commit.
 2. In the first cell run `%pip install semantic-link-labs lxml --q`, then restart the kernel if prompted.
 3. Paste or import `direct_lake_fallback_framing_check.py`.
 4. Set `workspaces` (and optional model filters / thresholds). Keep `write_output=False` for the first run.
@@ -87,7 +87,7 @@ Pipeline parameters can override `CheckConfig` fields (workspace list, threshold
 | `direct_lake_behavior` | Model setting: Automatic, DirectLakeOnly, or DirectQueryOnly. |
 | `table_name` | Table in the semantic model. |
 | `partition_mode` | Partition mode (DirectLake, Import, DirectQuery, …). |
-| `source_type`, `source_workspace`, `source_item` | Direct Lake source (typically a Lakehouse) from `get_direct_lake_sources`. |
+| `source_type`, `source_workspace`, `source_item` | Direct Lake source from `get_direct_lake_sources`. Stats and framing require the **Lakehouse item**, not its SQL analytics endpoint. |
 | `source_schema`, `source_table` | Entity mapping on the Direct Lake partition. |
 | `uses_sql_endpoint` | Whether the model connects via the SQL analytics endpoint (fallback is possible) or Direct Lake on OneLake. |
 | `fallback_reason_id`, `fallback_reason` | Values from `check_fallback_reason` (0 = no fallback reason). |
@@ -116,11 +116,11 @@ Parquet file count is `DeltaTable.detail().numFiles` (or the number of active `a
 
 ### Framing freshness
 
-A table is **STALE** when the latest Delta commit is newer than the last successful frame/refresh. It is **NOT_FRAMED** when the fallback reason is “This table is not framed”. The latest commit is read from the table’s OneLake abfss path, so framing still works when `get_lakehouse_tables` fails. Automatic “keep Direct Lake data up to date” usually reframes after commits; if that setting is off, or a load finished after the last frame, reports can lag. This script never triggers a refresh.
+A table is **STALE** when the latest Delta commit is newer than the last successful frame/refresh. It is **NOT_FRAMED** when the fallback reason is “This table is not framed”. The latest commit is read from the table’s OneLake abfss path on the **Lakehouse item**, so framing still works when `get_lakehouse_tables` fails. Do not point the source at the SQL analytics endpoint: that endpoint has no Delta `_delta_log`, and SQL views / RLS can force DirectQuery fallback even when the Lakehouse table is healthy. Automatic “keep Direct Lake data up to date” usually reframes after commits; if that setting is off, or a load finished after the last frame, reports can lag. This script never triggers a refresh.
 
 ### Limitations
 
-- Warehouse, mirrored, or SQL-endpoint-only sources may not expose Lakehouse Delta stats or history; guardrail and framing columns then stay empty (`UNKNOWN`) and `note` explains why.
+- Warehouse, mirrored, or SQL-endpoint-only sources may not expose Lakehouse Delta stats or history; guardrail and framing columns then stay empty (`UNKNOWN`) and `note` explains why. The source for files, rows, and framing must be the Lakehouse item itself, not its SQL analytics endpoint.
 - `get_lakehouse_tables(extended=True)` looks up the raw capacity SKU internally. On Fabric trial SKUs such as `FTL64` that call can fail with `single positional indexer is out-of-bounds`; the script retries without extended stats and fills files/rows/row groups from the Delta log and parquet footers instead.
 - The summary suggests attaching a lakehouse only when framing was not evaluated **and** `/lakehouse/default` (or `notebookutils.runtime.context`) shows no default lakehouse. It does not suggest that when Spark already read Delta history.
 - `get_lakehouse_tables(..., count_rows=True)` can take several minutes on large Lakehouses. The fallback prefers Delta log metadata; `COUNT(*)` is used only for tables under `small_table_max_bytes`.

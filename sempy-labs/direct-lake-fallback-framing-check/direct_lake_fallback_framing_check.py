@@ -8,8 +8,11 @@ models in one or more workspaces, then reports per table:
   versus the workspace capacity SKU (trial SKUs such as FTL64 map to F64)
 * Framing freshness (last model/table refresh vs. latest Delta commit)
 
-Defaults never modify semantic models. The only optional write is appending
-the result DataFrame to a Lakehouse Delta table for monitoring.
+Models are never refreshed, reframed, or otherwise changed. The only optional
+write is appending the result DataFrame to a Lakehouse Delta table.
+
+Stats and framing read the source **Lakehouse** Delta tables in OneLake, not
+the SQL analytics endpoint. Warehouse / SQL-endpoint-only sources stay UNKNOWN.
 
 Requires Semantic Link Labs and lxml in a Fabric notebook:
 
@@ -42,6 +45,7 @@ except ImportError:  # older semantic-link-labs
 from sempy_labs.lakehouse import get_lakehouse_tables
 from sempy_labs.tom import connect_semantic_model
 
+# FallbackReasonID 1 = "This table is not framed" in check_fallback_reason.
 FALLBACK_REASON_NOT_FRAMED = 1
 RESULT_COLUMNS = [
     "workspace_name",
@@ -86,6 +90,13 @@ _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 ONELAKE_DFS_HOST = "onelake.dfs.fabric.microsoft.com"
+
+# ---------------------------------------------------------------------------
+# Guardrail lookup: trial SKU mapping and Learn fallback table
+# ---------------------------------------------------------------------------
+# get_sku_size() returns capacity SKUs such as FTL64 (Fabric trial ≈ F64).
+# The published Direct Lake table uses F-SKUs and combined cells like
+# "F64/FT1/P1", so we map aliases before matching.
 SKU_TO_FABRIC_F = {
     "FT1": "F64",
     "TRIAL": "F64",
@@ -110,10 +121,11 @@ SKU_TO_FABRIC_F = {
     "EM3": "F32",
 }
 
-# Published Direct Lake capacity guardrails. Re-check against
-# https://learn.microsoft.com/en-us/fabric/fundamentals/direct-lake-overview#fabric-capacity-requirements
-# Tuple: parquet files / table, row groups / table, rows / table, max model size bytes
-# (None = Unlimited). Used only when the live HTML / sempy_labs lookup returns nothing.
+# Last-resort copy of the published Direct Lake capacity guardrails.
+# Re-check against GUARDRAIL_DOC_URL if Microsoft updates the table.
+# Tuple: parquet files / table, row groups / table, rows / table,
+# max model size bytes (None = Unlimited). Used only when live lookup
+# (sempy_labs + Learn HTML) returns nothing.
 _GB = 1024**3
 DIRECT_LAKE_GUARDRAILS_STATIC: dict[str, tuple[int, int, int, int | None]] = {
     "F2": (1_000, 1_000, 300_000_000, 10 * _GB),
@@ -147,9 +159,19 @@ GUARDRAIL_HTML_URLS = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class CheckConfig:
-    """Read-only defaults for the Direct Lake health check."""
+    """Read-only run options. Models are never modified.
+
+    ``write_output=True`` only appends/overwrites the result DataFrame in a
+    Lakehouse table. ``count_small_tables`` allows a full ``COUNT(*)`` when
+    Delta log ``numRecords`` is missing, but only under ``small_table_max_bytes``.
+    """
 
     # Empty tuple = notebook / attached-lakehouse workspace.
     workspaces: tuple[str, ...] = ()
@@ -190,7 +212,13 @@ CONFIG = CheckConfig(
 )
 
 
+# ---------------------------------------------------------------------------
+# Dependency check
+# ---------------------------------------------------------------------------
+
+
 def _lxml_available() -> bool:
+    """Return True if lxml can be imported (needed by pd.read_html)."""
     try:
         import lxml  # noqa: F401
 
@@ -212,6 +240,7 @@ def _warn_if_lxml_missing() -> bool:
 
 
 def _is_lakehouse_attached() -> bool:
+    """Return True if Semantic Link Labs reports a lakehouse on this notebook."""
     try:
         from sempy_labs.lakehouse import lakehouse_attached
 
@@ -243,6 +272,7 @@ def _default_lakehouse_present() -> bool:
 
 
 def _join_notes(*parts: Any) -> str | None:
+    """Join unique non-empty note fragments with '; '."""
     items: list[str] = []
     for part in parts:
         if part is None:
@@ -254,19 +284,23 @@ def _join_notes(*parts: Any) -> str | None:
 
 
 def _is_uuid(value: Any) -> bool:
+    """Return True if value looks like a GUID (workspace / lakehouse id)."""
     text = str(value or "").strip()
     return bool(text) and _UUID_RE.match(text) is not None
 
 
 def _now_utc() -> datetime:
+    """Current UTC time truncated to seconds (run timestamp)."""
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
 def _normalize_name(value: Any) -> str:
+    """Case-fold a name and strip Spark/SQL backticks for comparisons."""
     return str(value or "").strip().strip("`").lower()
 
 
 def _pick_column(frame: pd.DataFrame, *candidates: str) -> str | None:
+    """Find a DataFrame column ignoring spaces and case (sempy column names vary)."""
     if frame is None or frame.empty:
         lowered = {}
     else:
@@ -279,6 +313,7 @@ def _pick_column(frame: pd.DataFrame, *candidates: str) -> str | None:
 
 
 def _first_present(row: pd.Series, *candidates: str) -> Any:
+    """Return the first matching cell on a row, ignoring spaces and case."""
     lowered = {str(col).lower().replace(" ", ""): col for col in row.index}
     for candidate in candidates:
         key = candidate.lower().replace(" ", "")
@@ -288,6 +323,7 @@ def _first_present(row: pd.Series, *candidates: str) -> Any:
 
 
 def _as_optional_int(value: Any) -> int | None:
+    """Coerce Spark/pandas/pyarrow values to int, or None if missing."""
     if value is None:
         return None
     try:
@@ -325,6 +361,7 @@ def _map_sku_to_fabric_f(sku: str | None) -> str | None:
 
 
 def _sku_guardrail_candidates(sku: str | None) -> list[str]:
+    """Original SKU plus mapped F-SKU, in lookup order (e.g. FTL64, F64)."""
     if not sku:
         return []
     text = str(sku).strip()
@@ -362,6 +399,7 @@ def _parse_limit(value: Any) -> int | None:
 
 
 def _usage_pct(actual: int | float | None, limit: int | float | None) -> float | None:
+    """Percent of a SKU limit used, or None when actual or limit is missing."""
     if actual is None or limit is None or limit <= 0:
         return None
     return round((float(actual) / float(limit)) * 100.0, 2)
@@ -372,6 +410,7 @@ def _guardrail_status(
     warn_pct: float,
     critical_pct: float,
 ) -> str:
+    """Worst status among available usage percentages (OK / WARN / CRITICAL / UNKNOWN)."""
     present = [pct for pct in percentages if pct is not None]
     if not present:
         return "UNKNOWN"
@@ -384,6 +423,7 @@ def _guardrail_status(
 
 
 def _to_utc_datetime(value: Any) -> datetime | None:
+    """Parse Spark, pandas, .NET, or epoch timestamps to timezone-aware UTC."""
     if value is None:
         return None
     try:
@@ -438,6 +478,7 @@ def _to_utc_datetime(value: Any) -> datetime | None:
 
 
 def _enum_name(value: Any) -> str | None:
+    """TOM enum to short name (e.g. DirectLakeMode.DirectLake -> DirectLake)."""
     if value is None:
         return None
     text = str(value).strip()
@@ -447,6 +488,7 @@ def _enum_name(value: Any) -> str | None:
 
 
 def empty_report() -> pd.DataFrame:
+    """Empty result with the stable output schema (no rows, not a health signal)."""
     return pd.DataFrame(columns=RESULT_COLUMNS)
 
 
@@ -479,6 +521,7 @@ def list_workspace_models(workspace: str) -> pd.DataFrame:
 
 
 def _iter_model_refs(models: pd.DataFrame) -> list[tuple[str, str]]:
+    """Yield (model_name, model_id) from a list_datasets DataFrame."""
     if models is None or models.empty:
         return []
     name_col = _pick_column(models, "Dataset Name", "Name", "Display Name")
@@ -497,6 +540,7 @@ def _iter_model_refs(models: pd.DataFrame) -> list[tuple[str, str]]:
 
 
 def _is_included(model_name: str, config: CheckConfig) -> bool:
+    """Apply include/exclude name filters (case-insensitive)."""
     name = _normalize_name(model_name)
     if config.include_models:
         allowed = {_normalize_name(item) for item in config.include_models}
@@ -510,6 +554,7 @@ def _is_included(model_name: str, config: CheckConfig) -> bool:
 
 
 def _flatten_column_name(col: Any) -> str:
+    """Flatten a MultiIndex HTML column and strip Learn footnotes such as ^1^."""
     if isinstance(col, tuple):
         col = " ".join(str(part) for part in col if part and str(part) != "nan")
     return str(col).replace("^1^", "").strip().lower()
@@ -535,6 +580,7 @@ def _guardrail_cell(frame: pd.DataFrame, *needles: str) -> Any:
 
 
 def _rows_limit_from_cell(value: Any, column_hint: str | None) -> int | None:
+    """Convert 'rows per table (millions)' cells to an absolute row limit."""
     parsed = _parse_limit(value)
     if parsed is None:
         return None
@@ -552,6 +598,7 @@ def _sku_tokens_from_cell(value: Any) -> set[str]:
 
 
 def _sku_column(frame: pd.DataFrame) -> Any:
+    """Prefer a column named like Fabric SKU; otherwise use the first column."""
     for col in frame.columns:
         flat = _flatten_column_name(col)
         if "sku" in flat or flat.startswith("fabric"):
@@ -560,6 +607,7 @@ def _sku_column(frame: pd.DataFrame) -> Any:
 
 
 def _match_guardrail_rows(frame: pd.DataFrame, sku: str) -> pd.DataFrame:
+    """Match SKU rows after splitting combined cells such as F64/FT1/P1."""
     if frame is None or frame.empty or not sku:
         return frame.iloc[0:0] if frame is not None else pd.DataFrame()
     wanted = {sku.strip().upper()}
@@ -574,6 +622,7 @@ def _match_guardrail_rows(frame: pd.DataFrame, sku: str) -> pd.DataFrame:
 def _limits_dict_from_row(
     frame: pd.DataFrame, lookup_sku: str, original_sku: str, source: str
 ) -> dict[str, Any]:
+    """Parse one matched guardrail row into the limits dict used by the report."""
     parquet_limit = _parse_limit(
         _guardrail_cell(frame, "parquet files per table", "parquet files")
     )
@@ -605,6 +654,7 @@ def _limits_dict_from_row(
 
 
 def _limits_from_static(sku: str | None) -> dict[str, Any] | None:
+    """Look up DIRECT_LAKE_GUARDRAILS_STATIC after mapping trial/P/A/EM aliases."""
     for candidate in _sku_guardrail_candidates(sku):
         key = candidate.upper().replace(" ", "")
         row = DIRECT_LAKE_GUARDRAILS_STATIC.get(key)
@@ -628,6 +678,7 @@ def _limits_from_static(sku: str | None) -> dict[str, Any] | None:
 
 
 def _read_guardrail_html() -> pd.DataFrame | None:
+    """Fetch the published Direct Lake SKU table from Microsoft Learn (needs lxml)."""
     for url in GUARDRAIL_HTML_URLS:
         try:
             tables = pd.read_html(url)
@@ -645,6 +696,12 @@ def _read_guardrail_html() -> pd.DataFrame | None:
 
 
 def _guardrail_limits_from_sku(sku: str | None) -> dict[str, Any]:
+    """Resolve SKU limits: sempy_labs, then Learn HTML, then the static table.
+
+    ``get_directlake_guardrails_for_sku`` does exact equality on the first
+    column, so FTL64 and combined cells like F64/FT1/P1 miss. We therefore
+    split cells ourselves and keep a documented static fallback.
+    """
     empty: dict[str, Any] = {
         "parquet_files_limit": None,
         "row_groups_limit": None,
@@ -661,6 +718,8 @@ def _guardrail_limits_from_sku(sku: str | None) -> dict[str, Any]:
     candidates = _sku_guardrail_candidates(sku)
     last_error = None
 
+    # Order: SKU helper (may miss combined cells), full Learn table with
+    # split-match, live HTML scrape, then the static copy as last resort.
     for candidate in candidates:
         try:
             frame = get_directlake_guardrails_for_sku(candidate)
@@ -720,7 +779,13 @@ def _guardrail_limits_from_sku(sku: str | None) -> dict[str, Any]:
     return empty
 
 
+# ---------------------------------------------------------------------------
+# Delta log stats (files, rows, row groups) and framing via Delta history
+# ---------------------------------------------------------------------------
+
+
 def _try_spark() -> Any:
+    """Active Spark session, or None in a pure Python notebook without Spark."""
     try:
         from pyspark.sql import SparkSession
 
@@ -732,7 +797,7 @@ def _try_spark() -> Any:
 def _resolve_workspace_lakehouse_ids(
     lakehouse: str | None, workspace: str | None
 ) -> tuple[str | None, str | None]:
-    """Return (workspace_id, lakehouse_id)."""
+    """Resolve names or GUIDs to (workspace_id, lakehouse_id) for OneLake paths."""
     workspace_id = str(workspace).strip() if workspace and _is_uuid(workspace) else None
     lakehouse_id = str(lakehouse).strip() if lakehouse and _is_uuid(lakehouse) else None
     if workspace_id and lakehouse_id:
@@ -769,6 +834,12 @@ def _onelake_table_paths(
     schema_name: str | None,
     table_name: str,
 ) -> list[str]:
+    """Candidate abfss paths for a Lakehouse Delta table (schema and dbo variants).
+
+    Paths always target the Lakehouse item in OneLake, never the SQL analytics
+    endpoint. Schema-enabled lakehouses use Tables/<schema>/<table>; others use
+    Tables/<table>. Both are tried when the schema is dbo/empty.
+    """
     if not workspace_id or not lakehouse_id or not table_name:
         return []
     schema = (schema_name or "").strip() or None
@@ -776,6 +847,7 @@ def _onelake_table_paths(
     try:
         from sempy_labs._helper_functions import create_abfss_path
 
+        # dbo may live at Tables/<table> (no schema folder) or Tables/dbo/<table>.
         if schema and schema.lower() not in {"dbo"}:
             paths.append(
                 create_abfss_path(lakehouse_id, workspace_id, table_name, schema)
@@ -803,11 +875,13 @@ def _onelake_table_paths(
 
 
 def _delta_ident(path: str) -> str:
+    """Quote an abfss path for Spark SQL: delta.`abfss://...`."""
     escaped = path.replace("`", "``")
     return f"delta.`{escaped}`"
 
 
 def _spark_delta_table(spark: Any, path: str) -> Any:
+    """DeltaTable.forPath from delta-spark (read-only metadata / history)."""
     try:
         from delta.tables import DeltaTable
 
@@ -822,6 +896,7 @@ def _spark_delta_table(spark: Any, path: str) -> Any:
 
 
 def _dict_get_ci(payload: dict[str, Any], *names: str) -> Any:
+    """Case-insensitive dict get (Spark detail() keys vary by runtime)."""
     lowered = {str(key).lower().replace("_", ""): value for key, value in payload.items()}
     for name in names:
         key = name.lower().replace("_", "")
@@ -831,6 +906,7 @@ def _dict_get_ci(payload: dict[str, Any], *names: str) -> Any:
 
 
 def _parse_stats_num_records(stats: Any) -> int | None:
+    """Read numRecords from a Delta add.stats dict or JSON string (no table scan)."""
     if stats is None:
         return None
     if isinstance(stats, dict):
@@ -853,6 +929,7 @@ def _parse_stats_num_records(stats: Any) -> int | None:
 
 
 def _add_action_fields(add_obj: Any) -> tuple[str | None, int | None, int | None]:
+    """Extract (path, num_records, size) from a Delta log add action."""
     if add_obj is None:
         return None, None, None
     if hasattr(add_obj, "asDict"):
@@ -891,6 +968,7 @@ def _fs_ls(path: str) -> list[str]:
 
 
 def _apply_add_remove(adds: dict[str, dict[str, Any]], obj: Any, kind: str) -> None:
+    """Apply one add or remove action while reconstructing the current snapshot."""
     if kind == "add":
         file_path, records, size = _add_action_fields(obj)
         if file_path:
@@ -974,6 +1052,7 @@ def _delta_active_adds(spark: Any, table_path: str) -> dict[str, dict[str, Any]]
 
 
 def _local_table_dir(schema_name: str | None, table_name: str) -> str | None:
+    """Local path under /lakehouse/default when that mount is the source table."""
     schema = (schema_name or "").strip()
     candidates: list[str] = []
     if schema and schema.lower() not in {"dbo"}:
@@ -988,6 +1067,7 @@ def _local_table_dir(schema_name: str | None, table_name: str) -> str | None:
 
 
 def _open_parquet_source(uri: str) -> Any:
+    """Open a parquet file on abfss for footer reads (pyarrow.fs, then fsspec)."""
     try:
         import pyarrow.fs as pafs
 
@@ -1012,6 +1092,7 @@ def _row_groups_from_footers(
     table_name: str,
     max_files: int,
 ) -> tuple[int | None, str | None]:
+    """Sum parquet footer num_row_groups for active files (metadata only, capped)."""
     files = [name.lstrip("/") for name in relative_files if name][: max(0, max_files)]
     if not files:
         return None, "no active parquet files for row groups"
@@ -1053,6 +1134,7 @@ def _row_groups_from_footers(
 
 
 def _num_records_from_deltalake(path: str) -> tuple[int | None, list[str]]:
+    """Row count and file list via the deltalake package (add actions, not a scan)."""
     try:
         from deltalake import DeltaTable
 
@@ -1086,7 +1168,13 @@ def _delta_stats_from_path(
     schema_name: str | None,
     table_name: str,
 ) -> dict[str, Any]:
-    """Read-only Delta metadata for one abfss/table path."""
+    """Read-only Delta metadata for one OneLake table path.
+
+    Framing uses DESCRIBE HISTORY / DeltaTable.history(1). File count comes
+    from detail().numFiles or active add actions. Row count prefers add.stats
+    numRecords; COUNT(*) is used only for small tables. Row groups require
+    parquet footers (they are not stored in the Delta log).
+    """
     result: dict[str, Any] = {
         "parquet_files": None,
         "row_groups": None,
@@ -1103,6 +1191,7 @@ def _delta_stats_from_path(
     ident = _delta_ident(path)
     dt = _spark_delta_table(spark, path) if spark is not None else None
 
+    # Framing: latest commit only (history(1)), never a table scan or OPTIMIZE.
     if spark is not None:
         try:
             if dt is not None:
@@ -1168,6 +1257,7 @@ def _delta_stats_from_path(
         if result["parquet_files"] is None and rust_files:
             result["parquet_files"] = len(rust_files)
 
+    # COUNT(*) is a full scan; only for small tables when add.stats is missing.
     if (
         result["row_count"] is None
         and config.count_small_tables
@@ -1208,6 +1298,7 @@ class SourceStatsCache:
     """Cache lakehouse listings and per-table Delta metadata."""
 
     def __init__(self, config: CheckConfig) -> None:
+        """Store config and empty caches (one listing / Delta path per run)."""
         self._config = config
         self._tables: dict[tuple[str, str], pd.DataFrame | None] = {}
         self._table_errors: dict[tuple[str, str], str] = {}
@@ -1215,11 +1306,21 @@ class SourceStatsCache:
         self.details: list[str] = []
 
     def add_detail(self, message: str) -> None:
+        """Record a unique diagnostic for the summary Details line (once per run)."""
         text = str(message).strip()
         if text and text not in self.details:
             self.details.append(text)
 
     def lakehouse_tables(self, lakehouse: str, workspace: str) -> pd.DataFrame | None:
+        """List Lakehouse tables; fall back when extended stats crash on trial SKUs.
+
+        ``extended=True`` asks Semantic Link Labs for file/row/row-group stats. That
+        path looks up the raw capacity SKU and then does ``.iloc[0]`` on the
+        guardrail frame. Trial SKUs such as FTL64 yield an empty frame, so the
+        call raises ``single positional indexer is out-of-bounds``. Retrying
+        with ``extended=False`` still returns the table list (including Location);
+        file/row/row-group numbers then come from the Delta log instead.
+        """
         key = (_normalize_name(workspace), _normalize_name(lakehouse))
         if key in self._tables:
             return self._tables[key]
@@ -1262,6 +1363,7 @@ class SourceStatsCache:
         return self._tables[key]
 
     def listing_note(self, lakehouse: str, workspace: str) -> str | None:
+        """Short error from a failed get_lakehouse_tables call, if any."""
         key = (_normalize_name(workspace), _normalize_name(lakehouse))
         return self._table_errors.get(key)
 
@@ -1274,6 +1376,10 @@ class SourceStatsCache:
         table_name: str,
         location: str | None,
     ) -> dict[str, Any]:
+        """Delta history and stats for one table; independent of get_lakehouse_tables.
+
+        Reads the Lakehouse OneLake path (abfss), not the SQL analytics endpoint.
+        """
         paths: list[str] = []
         if location and not (isinstance(location, float) and pd.isna(location)):
             paths.append(str(location))
@@ -1326,6 +1432,7 @@ def _match_lakehouse_row(
     schema_name: str | None,
     table_name: str,
 ) -> pd.Series | None:
+    """Pick the get_lakehouse_tables row for a model table (schema-aware)."""
     if tables is None or tables.empty or not table_name:
         return None
     name_col = _pick_column(tables, "Table Name", "Name")
@@ -1352,6 +1459,7 @@ def _match_lakehouse_row(
 
 
 def _table_source_from_tom(table: Any) -> dict[str, Any]:
+    """Read Direct Lake partition source and last refresh from TOM (no writes)."""
     info: dict[str, Any] = {
         "partition_mode": None,
         "source_schema": None,
@@ -1405,6 +1513,7 @@ def _table_source_from_tom(table: Any) -> dict[str, Any]:
 
 
 def _fallback_lookup(fallback_df: pd.DataFrame) -> dict[str, tuple[int | None, str | None]]:
+    """Map table name -> (FallbackReasonID, detail) from check_fallback_reason."""
     lookup: dict[str, tuple[int | None, str | None]] = {}
     if fallback_df is None or fallback_df.empty:
         return lookup
@@ -1429,6 +1538,7 @@ def _resolve_source(
     expression_name: str | None,
     sources: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    """Match a table's M expression to get_direct_lake_sources (Lakehouse vs SQL)."""
     if not sources:
         return {}
     if expression_name:
@@ -1481,6 +1591,7 @@ def _framing_status(
     delta_commit: datetime | None,
     is_direct_lake: bool,
 ) -> str:
+    """CURRENT / STALE / NOT_FRAMED / UNKNOWN from refresh time vs Delta history."""
     if not is_direct_lake:
         return "N/A"
     if fallback_reason_id == FALLBACK_REASON_NOT_FRAMED:
@@ -1502,6 +1613,7 @@ def _error_row(
     error_message: str,
     checked_at: datetime,
 ) -> dict[str, Any]:
+    """One result row for a workspace/model failure (other models still run)."""
     row = {column: None for column in RESULT_COLUMNS}
     row.update(
         {
@@ -1532,8 +1644,16 @@ def inspect_model(
     stats_cache: SourceStatsCache,
     checked_at: datetime,
 ) -> list[dict[str, Any]]:
+    """Inspect one Direct Lake model read-only; return one report row per table.
+
+    TOM is opened with ``readonly=True`` so this never refreshes or reframes.
+    Stats and framing use the source **Lakehouse** item in OneLake. The SQL
+    analytics endpoint can host views/RLS that force DirectQuery fallback and
+    has no Delta log, so it is not used as the source of files/rows/history.
+    """
     rows: list[dict[str, Any]] = []
 
+    # Read-only TOM: never refresh, reframe, or persist model changes.
     with connect_semantic_model(
         dataset=model_id, workspace=workspace_id, readonly=True
     ) as tom:
@@ -1593,6 +1713,9 @@ def inspect_model(
             listing_note = None
             delta_stats: dict[str, Any] = {}
 
+            # Stats/history need the Lakehouse item (OneLake Delta), not the SQL
+            # analytics endpoint. usesSqlEndpoint still appears on the row so
+            # operators can see fallback risk from views/RLS.
             if is_direct_lake and source_type == "Lakehouse" and source_item and source_workspace_ref:
                 lh_tables = stats_cache.lakehouse_tables(
                     str(source_item), str(source_workspace_ref)
@@ -1634,6 +1757,7 @@ def inspect_model(
                     table_size_bytes = _as_optional_int(delta_stats.get("table_size_bytes"))
                 delta_commit = delta_stats.get("last_commit")
             elif is_direct_lake:
+                # Warehouse / SQL-endpoint-only / missing ids: no Delta log to read.
                 listing_note = "Direct Lake source is not a Lakehouse or source ids are missing"
 
             parquet_pct = _usage_pct(parquet_files, limits.get("parquet_files_limit"))
@@ -1718,6 +1842,7 @@ def inspect_model(
 
 
 def _unique_notes(series: pd.Series, limit: int = 4) -> list[str]:
+    """First unique non-empty note strings (keeps the Hint line short)."""
     values: list[str] = []
     if series is None:
         return values
@@ -1730,6 +1855,11 @@ def _unique_notes(series: pd.Series, limit: int = 4) -> list[str]:
     return values
 
 
+# ---------------------------------------------------------------------------
+# Summary / hint
+# ---------------------------------------------------------------------------
+
+
 def print_summary(
     report_df: pd.DataFrame,
     *,
@@ -1738,6 +1868,12 @@ def print_summary(
     lakehouse_ok: bool = True,
     details: list[str] | None = None,
 ) -> None:
+    """Print counts, not-evaluated totals, a context-aware Hint, and Details once.
+
+    The attach-lakehouse hint is only shown when framing was not evaluated and
+    this notebook has no default lakehouse. Framing that already succeeded via
+    Spark/Delta history must not ask the operator to attach a lakehouse.
+    """
     print("\n=== Direct Lake fallback & framing check ===")
     if report_df.empty:
         print("No Direct Lake tables were found.")
@@ -1775,6 +1911,7 @@ def print_summary(
             hints.append(
                 "install lxml (`%pip install semantic-link-labs lxml --q`)"
             )
+        # Do not suggest attaching a lakehouse when framing already worked.
         if not_eval_framing and not spark_ok:
             hints.append(
                 "Spark is unavailable; attach a lakehouse so Delta history can be read"
@@ -1825,6 +1962,7 @@ def print_summary(
 
 
 def write_report(report_df: pd.DataFrame, config: CheckConfig) -> None:
+    """Optional write of the result DataFrame only; semantic models stay untouched."""
     if not config.write_output:
         return
     if report_df.empty:
@@ -1846,6 +1984,11 @@ def write_report(report_df: pd.DataFrame, config: CheckConfig) -> None:
 
 
 def run_check(config: CheckConfig | None = None) -> pd.DataFrame:
+    """Run the read-only check and return one pandas row per Direct Lake table.
+
+    Never refreshes or reframes models. ``write_output`` is the only write, and
+    it targets a monitoring table — not the semantic models under inspection.
+    """
     cfg = config or CheckConfig()
     if cfg.critical_pct < cfg.warn_pct:
         raise ValueError("critical_pct must be greater than or equal to warn_pct.")
@@ -1983,4 +2126,5 @@ def run_check(config: CheckConfig | None = None) -> pd.DataFrame:
     return report_df
 
 
+# Notebook entry point: produce report_df. Models are never modified.
 report_df = run_check(CONFIG)
