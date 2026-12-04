@@ -22,7 +22,7 @@ Empty category folders are placeholders; snippets will be added over time.
 
 | Date | Category | Title | Summary |
 | --- | --- | --- | --- |
-| 2026-12-02 | [pyspark-fabric](pyspark-fabric/delta-table-maintenance-optimize-vorder-vacuum/) | [Automated Delta Table Maintenance (OPTIMIZE, V-Order & VACUUM)](pyspark-fabric/delta-table-maintenance-optimize-vorder-vacuum/) | Production-safe PySpark maintenance for Fabric Lakehouse Delta tables: discovery, OPTIMIZE with V-Order, 168-hour VACUUM, dry-run, and metrics. |
+| 2026-12-02 | [pyspark-fabric](pyspark-fabric/delta-table-maintenance-optimize-vorder-vacuum/) | [Automated Delta Table Maintenance (OPTIMIZE, V-Order & VACUUM)](pyspark-fabric/delta-table-maintenance-optimize-vorder-vacuum/) | Production-safe PySpark maintenance for Fabric Lakehouse Delta tables: discovery, OPTIMIZE with V-Order, 168-hour VACUUM, informative dry-run, and metrics. |
 | 2026-12-04 | [sempy-labs](sempy-labs/direct-lake-fallback-framing-check/) | [Direct Lake Fallback & Framing Check with Semantic Link Labs](sempy-labs/direct-lake-fallback-framing-check/) | Read-only health check for Direct Lake models: fallback risk, SKU guardrail utilisation, and stale framing vs. the latest Delta commit. |
 
 The machine-readable catalog is [`manifest.json`](manifest.json).
