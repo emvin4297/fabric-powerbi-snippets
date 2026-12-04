@@ -5,8 +5,8 @@
     "title": "Automated Delta Table Maintenance (OPTIMIZE, V-Order & VACUUM) in Microsoft Fabric",
     "title_de": "Automatisierte Delta-Tabellen-Wartung (OPTIMIZE, V-Order & VACUUM) in Microsoft Fabric",
     "title_en": "Automated Delta Table Maintenance (OPTIMIZE, V-Order & VACUUM) in Microsoft Fabric",
-    "summary_de": "Automatisierte Wartung von Delta-Tabellen in Microsoft Fabric Lakehouses mit OPTIMIZE, V-Order und sicherem VACUUM – inkl. Dry-Run-Modus und Metrik-Log für stabile Direct-Lake-Performance.",
-    "summary_en": "Production-safe PySpark maintenance script for Microsoft Fabric Lakehouse Delta tables combining table discovery, OPTIMIZE with V-Order, 168-hour VACUUM cleanup, dry-run mode, and structured metrics logging.",
+    "summary_de": "Automatisierte Wartung von Delta-Tabellen in Microsoft Fabric Lakehouses mit OPTIMIZE, V-Order und sicherem VACUUM – inkl. informativem Dry-Run (OPTIMIZE-Empfehlung, korrekte VACUUM-Dateizahlen) und Metrik-Log für stabile Direct-Lake-Performance.",
+    "summary_en": "Production-safe PySpark maintenance script for Microsoft Fabric Lakehouse Delta tables combining table discovery, OPTIMIZE with V-Order, 168-hour VACUUM cleanup, an informative dry-run (OPTIMIZE file-size pre-check and accurate VACUUM file counts), and structured metrics logging.",
     "url": "https://github.com/emvin4297/fabric-powerbi-snippets/tree/main/pyspark-fabric/delta-table-maintenance-optimize-vorder-vacuum",
     "image_url": "https://raw.githubusercontent.com/emvin4297/fabric-powerbi-snippets/main/pyspark-fabric/delta-table-maintenance-optimize-vorder-vacuum/diagram.png",
     "tags": [

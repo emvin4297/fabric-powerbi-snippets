@@ -1,6 +1,6 @@
 # Automated Delta Table Maintenance (OPTIMIZE, V-Order & VACUUM) in Microsoft Fabric
 
-> **Kurzbeschreibung (DE):** Automatisierte Wartung von Delta-Tabellen in Microsoft Fabric Lakehouses mit OPTIMIZE, V-Order und sicherem VACUUM – inkl. Dry-Run-Modus und strukturiertem Metrik-Log für stabile Direct-Lake-Performance.
+> **Kurzbeschreibung (DE):** Automatisierte Wartung von Delta-Tabellen in Microsoft Fabric Lakehouses mit OPTIMIZE, V-Order und sicherem VACUUM – inkl. informativem Dry-Run (OPTIMIZE-Empfehlung, korrekte VACUUM-Dateizahlen) und strukturiertem Metrik-Log für stabile Direct-Lake-Performance.
 
 ![Automated Delta table maintenance pipeline in Microsoft Fabric](./diagram.png)
 
@@ -16,7 +16,8 @@ This snippet is a single Fabric PySpark script that:
 2. Applies include/exclude filters and production-safe defaults (`dry_run=True`, `vacuum_retention_hours=168`).
 3. Compacts files with `OPTIMIZE` and, when enabled, rewrites them with V-Order (`OPTIMIZE … VORDER`) so Direct Lake scans VertiPaq-aligned Parquet.
 4. Cleans unreferenced files with `VACUUM … RETAIN <hours> HOURS` after the 168-hour safety check.
-5. Writes one metrics row per table and action (files added/removed, duration, error) to a Spark DataFrame and prints a summary.
+5. In dry-run, pre-checks each table with `DESCRIBE DETAIL` (file count, size, average file size, OPTIMIZE recommendation) and runs `VACUUM … DRY RUN` to count candidate files (and bytes when the result includes sizes).
+6. Writes one metrics row per table and action to a Spark DataFrame (`summary_df`) and prints a summary. Readable names go in `table_name`; planned SQL goes in `planned_command`; `error_message` is reserved for real errors.
 
 The script is intended to run after ingestion, not in the write path.
 
@@ -25,7 +26,7 @@ The script is intended to run after ingestion, not in the write path.
 - A Microsoft Fabric workspace with a Lakehouse that contains Delta tables.
 - A Fabric notebook **or** Spark job definition with that Lakehouse attached as the default.
 - Spark compute that can run Delta Lake SQL (`OPTIMIZE`, `VACUUM`). Do not use the SQL analytics endpoint or Warehouse SQL editor.
-- On schema-enabled Lakehouses, set `schema_name` (typically `dbo`) so `spark.catalog.listTables()` sees the intended schema.
+- On schema-enabled Lakehouses, set `schema_name` (typically `dbo`) so `spark.catalog.listTables()` sees the intended schema and summary labels use `schema.table`.
 
 ## Configuration & Usage
 
@@ -33,14 +34,17 @@ Copy `delta_table_maintenance.py` into a Fabric notebook (or point a Spark job d
 
 ```python
 CONFIG = MaintenanceConfig(
-    dry_run=True,                  # keep True until the plan looks correct
-    enable_vorder=True,            # OPTIMIZE … VORDER
-    vacuum_retention_hours=168,    # 7-day default
-    schema_name=None,              # e.g. "dbo"
-    include_tables=(),             # e.g. ("fact_sales", "dbo.dim_date")
-    exclude_tables=(),             # e.g. ("staging_tmp",)
+    dry_run=True,                       # keep True until the plan looks correct
+    enable_vorder=True,                 # OPTIMIZE … VORDER
+    vacuum_retention_hours=168,         # 7-day default
+    schema_name=None,                   # e.g. "dbo"
+    include_tables=(),                  # e.g. ("fact_sales", "dbo.dim_date")
+    exclude_tables=(),                  # e.g. ("staging_tmp",)
     continue_on_error=True,
-    allow_short_retention=False,   # refuse VACUUM below 168 hours unless True
+    allow_short_retention=False,        # refuse VACUUM below 168 hours unless True
+    optimize_min_file_count=10,         # OPTIMIZE dry-run recommendation
+    optimize_target_file_bytes=128*1024*1024,  # recommend when avg file size is below 128 MiB
+    small_file_bytes=32*1024*1024,      # used in the recommendation reason
 )
 ```
 
@@ -48,7 +52,7 @@ CONFIG = MaintenanceConfig(
 
 1. Create a PySpark notebook and attach the target Lakehouse as the default Lakehouse.
 2. Paste or import `delta_table_maintenance.py`.
-3. Leave `dry_run=True` and run the notebook. Review the printed SQL and the summary DataFrame (`summary_df`).
+3. Leave `dry_run=True` and run the notebook. Review the printed SQL, OPTIMIZE pre-check, VACUUM file counts, and the summary DataFrame (`summary_df`).
 4. Set `dry_run=False` and run again during a quiet window after ingestion has finished.
 
 ### Schedule in a Fabric pipeline
@@ -57,12 +61,16 @@ CONFIG = MaintenanceConfig(
 2. Create a Data Pipeline and add a **Notebook** activity that points at that notebook. Attach the same Lakehouse.
 3. Place the activity after the load/transform notebook so compaction runs on settled data.
 4. Add a schedule (for example daily or weekly). Choose a window that does not overlap heavy writers.
-5. Keep the first scheduled runs in dry-run mode, then switch `dry_run=False` once the include/exclude list and durations look correct.
+5. Keep the first scheduled runs in dry-run mode, then switch `dry_run=False` once the include/exclude list, OPTIMIZE recommendations, and VACUUM volumes look correct.
 6. Optionally add a **Refresh SQL analytics endpoint** activity after maintenance if Direct Lake semantic models should pick up layout changes immediately.
 
 Pipeline parameters can override `MaintenanceConfig` fields (schema, include/exclude, `dry_run`) so the same notebook covers more than one Lakehouse.
 
 ## Operational Notes
+
+### Readable table names
+
+SQL commands still use the fully qualified Spark identifier. Prints and `summary_df.table_name` use a readable label: `bronze_clubs`, or `dbo.bronze_clubs` when `schema_name` is set. Catalog/lakehouse qualifiers are not shown.
 
 ### V-Order vs. write overhead
 
@@ -74,4 +82,10 @@ V-Order reorganizes Parquet (row groups, encoding, compression) for faster reads
 
 ### Dry-run mode
 
-`dry_run=True` (the default) does not compact or delete data. It prints the `OPTIMIZE` statement that would run and executes `VACUUM … DRY RUN` to count files that would be removed. Use it to validate table discovery, filters, and expected VACUUM volume before a live run.
+`dry_run=True` (the default) does not compact or delete data.
+
+- **OPTIMIZE** is not executed. The script reads `DESCRIBE DETAIL` (`numFiles`, `sizeInBytes`, average file size) and sets `recommended` / `recommend_reason` when there are many files and the average size is below `optimize_target_file_bytes`. Exact small-file counts are included only when Detail already provides them — the pre-check does not list files in OneLake.
+- **VACUUM** runs `VACUUM … DRY RUN`. File counts come from the listed file paths (one row per path in Delta Lake), a nested list of paths, or a `Found N files` summary row — not from a dummy single-row result. `bytes_removed` is filled when the result includes sizes.
+- Planned SQL is stored in `planned_command`. `error_message` stays empty unless a command actually failed.
+
+Use dry-run to validate table discovery, filters, OPTIMIZE recommendations, and expected VACUUM volume before a live run.
