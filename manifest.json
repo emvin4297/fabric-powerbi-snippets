@@ -3,6 +3,8 @@
     "date": "2026-12-02",
     "category": "pyspark-fabric",
     "title": "Automated Delta Table Maintenance (OPTIMIZE, V-Order & VACUUM) in Microsoft Fabric",
+    "title_de": "Automatisierte Delta-Tabellen-Wartung (OPTIMIZE, V-Order & VACUUM) in Microsoft Fabric",
+    "title_en": "Automated Delta Table Maintenance (OPTIMIZE, V-Order & VACUUM) in Microsoft Fabric",
     "summary_de": "Automatisierte Wartung von Delta-Tabellen in Microsoft Fabric Lakehouses mit OPTIMIZE, V-Order und sicherem VACUUM – inkl. Dry-Run-Modus und Metrik-Log für stabile Direct-Lake-Performance.",
     "summary_en": "Production-safe PySpark maintenance script for Microsoft Fabric Lakehouse Delta tables combining table discovery, OPTIMIZE with V-Order, 168-hour VACUUM cleanup, dry-run mode, and structured metrics logging.",
     "url": "https://github.com/emvin4297/fabric-powerbi-snippets/tree/main/pyspark-fabric/delta-table-maintenance-optimize-vorder-vacuum",
@@ -15,6 +17,27 @@
       "OPTIMIZE",
       "VACUUM",
       "Direct Lake"
+    ]
+  },
+  {
+    "date": "2026-12-04",
+    "category": "sempy-labs",
+    "title": "Direct Lake Fallback & Framing Check with Semantic Link Labs",
+    "title_de": "Direct-Lake-Fallback- & Framing-Check mit Semantic Link Labs",
+    "title_en": "Direct Lake Fallback & Framing Check with Semantic Link Labs",
+    "summary_de": "Read-only Health-Check für Direct-Lake-Semantikmodelle: Fallback-Risiko (DirectLakeBehavior und Fallback-Reason), Guardrail-Auslastung (Zeilen, Parquet-Dateien, Row Groups) und Framing-Status (letzter Refresh vs. Delta-Commit) als eine pandas-Tabelle je Modell und Tabelle.",
+    "summary_en": "Read-only health check for Direct Lake semantic models: DirectQuery fallback risk, SKU guardrail utilisation (rows, Parquet files, row groups), and stale framing versus the latest Delta commit — one tidy pandas row per model and table.",
+    "url": "https://github.com/emvin4297/fabric-powerbi-snippets/tree/main/sempy-labs/direct-lake-fallback-framing-check",
+    "image_url": "https://raw.githubusercontent.com/emvin4297/fabric-powerbi-snippets/main/sempy-labs/direct-lake-fallback-framing-check/diagram.png",
+    "tags": [
+      "Microsoft Fabric",
+      "Semantic Link Labs",
+      "sempy_labs",
+      "Direct Lake",
+      "DirectQuery Fallback",
+      "Guardrails",
+      "Framing",
+      "Power BI"
     ]
   }
 ]
