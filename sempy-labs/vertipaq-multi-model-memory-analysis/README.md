@@ -1,6 +1,6 @@
 # VertiPaq Memory Analysis Across Multiple Semantic Models with Semantic Link Labs
 
-> **Kurzbeschreibung (DE):** Read-only VertiPaq-Speicheranalyse über alle Semantikmodelle eines oder mehrerer Workspaces mit Semantic Link Labs: konsolidierte Spalten- und Modellgrößen, Kardinalität und regelbasierte Sparhinweise. Direct-Lake-Ergebnisse (Speicher und Größe) spiegeln die aktuelle Residency wider und können zwischen Läufen stark schwanken.
+> **Kurzbeschreibung (DE):** Read-only VertiPaq-Speicheranalyse über alle Semantikmodelle eines oder mehrerer Workspaces mit Semantic Link Labs: konsolidierte Spalten- und Modellgrößen, Kardinalität und regelbasierte Sparhinweise. Direct-Lake-Speicher und -Größe folgen der aktuellen Residency. Kardinalität ist bei Direct Lake standardmäßig oft unbekannt; `read_stats_from_data=True` berechnet Distinct Counts (kann Spalten einlagern).
 
 ![VertiPaq memory analysis across multiple semantic models in Microsoft Fabric](./diagram.png)
 
@@ -53,7 +53,7 @@ CONFIG = AnalysisConfig(
     datetime_cardinality_ratio=0.50,
     datetime_min_cardinality=10_000,
     continue_on_error=True,        # one failing model does not stop the run
-    read_stats_from_data=False,    # True runs DAX/Spark DISTINCTCOUNT (can page Direct Lake in)
+    read_stats_from_data=False,    # True = DISTINCTCOUNT (pages Direct Lake in; run off-peak)
     save_to_lakehouse=SAVE_TO_LAKEHOUSE,
     output_workspace=None,
     output_lakehouse=None,         # defaults to the attached lakehouse
@@ -94,8 +94,9 @@ The script returns three pandas DataFrames.
 | `table_name`, `column_name` | Table and column (RowNumber helper columns are excluded). |
 | `column_type` | VertiPaq column type (Data, Calculated, …). |
 | `data_type` | VertiPaq data type (String, Int64, DateTime, …). |
-| `cardinality` | Distinct values. Prefer the read-only H$ storage-table DMV (`ROWS_COUNT - 3`) when VertiPaq Analyzer reports 0. **NaN** when unknown — never a sentinel 0. |
+| `cardinality` | Distinct values when known. **NaN** (NULL) when unknown — never a sentinel 0. With the default `read_stats_from_data=False`, Direct Lake is usually unknown (see [Cardinality and Direct Lake (opt-in)](#cardinality-and-direct-lake-opt-in)). |
 | `total_size_bytes` | Data + dictionary + hierarchy size (bytes). Direct Lake: resident columns only. |
+| `size_source` | Same label as the model overview: where `total_size_bytes` for **the model** came from (`model_summary`, `tables_total_size`, `columns_total_size`, or `get_semantic_model_size`). Copied onto each column row so the top-N table shows it. |
 | `dictionary_size_bytes`, `data_size_bytes`, `hierarchy_size_bytes` | VertiPaq size breakdown (bytes). |
 | `pct_of_table`, `pct_of_model` | Column size relative to the table (`% Table`) and the model (`% DB`). |
 | `encoding` | Encoding hint from VertiPaq Analyzer when present. |
@@ -127,7 +128,7 @@ Column `% of model` is always recalculated against this same `total_size_bytes` 
 
 ### `top_columns_df`
 
-The top `top_n` rows of `column_df` by `total_size_bytes` (successful columns only), including hints.
+The top `top_n` rows of `column_df` by `total_size_bytes` (successful columns only), including hints and `size_source`.
 
 ### Hint codes
 
@@ -145,15 +146,22 @@ The top `top_n` rows of `column_df` by `total_size_bytes` (successful columns on
 
 `vertipaq_analyzer` is called with `export=None` and, on semantic-link-labs 0.19.x, `visualize=False` so a multi-model loop does not render the HTML widget once per model.
 
-`read_stats_from_data=False` (the default) does **not** run DAX `DISTINCTCOUNT` or Spark distinct counts. In semantic-link-labs **0.19.0** and current GitHub `main`, `vertipaq_analyzer` copies `fabric.list_columns(..., extended=True)['Column Cardinality']` through `cast_to_type(..., "int")`, which turns missing stats into **0**. Cardinality is only overwritten from data when `read_stats_from_data=True` (DAX distinct counts for Import; Spark/SQL on the lakehouse/warehouse for Direct Lake — and DAX can page Direct Lake columns into memory). This snippet therefore:
-
-1. Treats analyzer `Cardinality` 0 / missing as **unknown** (NaN), never as a real distinct count.
-2. Fills positive cardinality from a read-only DMV fallback: `$SYSTEM.DISCOVER_STORAGE_TABLE_COLUMNS` (or `INFO.STORAGETABLECOLUMNS()`) plus `$SYSTEM.DISCOVER_STORAGE_TABLES` H$ hierarchies (`ROWS_COUNT - 3`, the SQLBI VertiPaq Analyzer formula). That reads storage metadata only; it does not page Direct Lake columns in.
-3. Skips high-cardinality, key, and datetime hints when cardinality stays unknown, and records `CARDINALITY_UNKNOWN_NOTE` on the row.
-
-Set `read_stats_from_data=True` only when you explicitly want DISTINCTCOUNT / Spark stats.
+`read_stats_from_data` stays **False** by default. See [Cardinality and Direct Lake (opt-in)](#cardinality-and-direct-lake-opt-in). Analyzer `Cardinality` 0 is treated as unknown (NaN). A read-only H$ storage-table DMV may fill a few columns; it does not page Direct Lake columns in.
 
 Column names are matched without spaces/underscores/case (`Total Size` vs `TotalSize`, `% DB` vs `% Model`) because the returned structure is stable in 0.19.0 but extras such as `Source Column` differ across builds.
+
+### Cardinality and Direct Lake (opt-in)
+
+Keep `read_stats_from_data=False` for the usual, cheap run. Cardinality then comes only from VertiPaq **storage metadata** (analyzer `Column Cardinality`, plus `$SYSTEM.DISCOVER_STORAGE_TABLES` H$ `ROWS_COUNT - 3` / `INFO.STORAGETABLECOLUMNS()`). For Direct Lake that metadata is often empty, so **most columns stay unknown (NaN/NULL)** and cardinality, key, and datetime hints practically never fire. Hidden-candidate and large-calculated-column hints do not need cardinality and still can fire.
+
+Set `read_stats_from_data=True` when you need real distinct counts and those hints:
+
+- **Import:** DAX `DISTINCTCOUNT` on each column.
+- **Direct Lake:** Spark/SQL distinct counts on the lakehouse/warehouse.
+- The run **takes longer**, **may page Direct Lake columns into memory**, and should be scheduled **off-peak**.
+- Models are still not refreshed, exported, or written.
+
+The printed summary and each unknown row’s `note` point at this opt-in.
 
 ### Direct Lake residency
 
@@ -172,6 +180,6 @@ Hidden + not in relationships + not in hierarchies is **not** proof that a colum
 - XMLA must be reachable. Models in workspaces without an XMLA endpoint, or that the identity cannot Build/read, are skipped with `error_message` set.
 - Default (automatically generated) lakehouse semantic models are included unless `skip_default_semantic_models=True`.
 - Composite models are reported as `Mixed (…)` from partition modes.
-- Cardinality: analyzer 0 is treated as unknown. The H$ storage-table fallback can still be 0/missing for Direct Lake columns that are not resident; those rows stay NaN and cardinality-dependent hints are skipped.
+- Cardinality with the default `read_stats_from_data=False` is often unknown for Direct Lake (storage metadata only). Set the opt-in to compute distinct counts; that can page Direct Lake columns into memory and should run off-peak.
 - Older semantic-link-labs builds (before `visualize=False`) will still display the VertiPaq HTML widget once per model; the returned DataFrames are still collected.
 - `SAVE_TO_LAKEHOUSE=True` requires an attached Lakehouse (or explicit `output_lakehouse` / `output_workspace`). Semantic models remain untouched.

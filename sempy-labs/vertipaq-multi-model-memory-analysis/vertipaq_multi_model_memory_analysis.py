@@ -17,9 +17,10 @@ with slightly different extras (for example ``Source Column``).
 
 ``Cardinality`` is 0 in that Columns frame unless ``read_stats_from_data=True``
 (``cast_to_type`` turns missing ``Column Cardinality`` into 0). This script
-fills positive distinct counts from a read-only H$ storage-table DMV and
-stores NaN when cardinality is still unknown, so 0 is never treated as a
-real value. Model ``total_size_bytes`` is labelled with ``size_source``.
+stores NaN when cardinality is still unknown (typical for Direct Lake).
+Keep ``read_stats_from_data=False`` by default; set it True to compute
+distinct counts (can page Direct Lake columns into memory; run off-peak).
+Model ``total_size_bytes`` is labelled with ``size_source``.
 
 Requires Semantic Link Labs in a Fabric notebook:
 
@@ -59,6 +60,7 @@ COLUMN_RESULT_COLUMNS = [
     "data_type",
     "cardinality",
     "total_size_bytes",
+    "size_source",
     "dictionary_size_bytes",
     "data_size_bytes",
     "hierarchy_size_bytes",
@@ -172,10 +174,9 @@ NOT_RESIDENT_NOTE = (
     "may be zero and does not represent full potential size."
 )
 CARDINALITY_UNKNOWN_NOTE = (
-    "Cardinality unknown: VertiPaq Analyzer reports 0 unless "
-    "read_stats_from_data=True (which can page Direct Lake columns in), and "
-    "the read-only storage-table DMV had no H$ hierarchy row count; "
-    "high-cardinality, key, and datetime hints skipped."
+    "Cardinality unknown (storage metadata only; typical for Direct Lake). "
+    "Set read_stats_from_data=True to compute them; this can page Direct Lake "
+    "columns into memory. High-cardinality, key, and datetime hints skipped."
 )
 
 # SQLBI VertiPaq Analyzer: DISCOVER_STORAGE_TABLES H$ ROWS_COUNT includes
@@ -241,11 +242,12 @@ class AnalysisConfig:
     datetime_cardinality_ratio: float = 0.50
     datetime_min_cardinality: int = 10_000
     continue_on_error: bool = True
-    # False (default): do not run DAX DISTINCTCOUNT / Spark distinct counts.
-    # Cardinality then comes from VertiPaq Analyzer (often 0) plus a read-only
-    # DISCOVER_STORAGE_TABLES H$ fallback that does not page Direct Lake
-    # columns in. True matches vertipaq_analyzer(read_stats_from_data=True)
-    # and can page Direct Lake columns into memory.
+    # False (default): cardinality from storage metadata only — often unknown
+    # for Direct Lake, so key/datetime hints usually do not fire. True computes
+    # real distinct counts via vertipaq_analyzer(read_stats_from_data=True):
+    # DAX DISTINCTCOUNT for Import, Spark/SQL for Direct Lake. That can page
+    # Direct Lake columns into memory, takes longer, and should run off-peak;
+    # it enables cardinality, key, and datetime hints.
     read_stats_from_data: bool = False
     save_to_lakehouse: bool = False
     output_workspace: str | None = None
@@ -267,7 +269,7 @@ CONFIG = AnalysisConfig(
     datetime_cardinality_ratio=0.50,
     datetime_min_cardinality=10_000,
     continue_on_error=True,
-    read_stats_from_data=False,
+    read_stats_from_data=False,  # True = DISTINCTCOUNT (pages Direct Lake in; run off-peak)
     save_to_lakehouse=SAVE_TO_LAKEHOUSE,  # keep False for a read-only run
     output_workspace=None,
     output_lakehouse=None,  # defaults to the lakehouse attached to the notebook
@@ -632,7 +634,8 @@ def call_vertipaq_analyzer(
     Always passes ``export=None``. When the installed semantic-link-labs build
     supports ``visualize`` (0.19.0 / current GitHub), it is set to False so a
     multi-model loop does not render the HTML widget once per model.
-    ``read_stats_from_data`` stays False unless the caller opts in.
+    ``read_stats_from_data`` stays False unless the caller opts in
+    (can page Direct Lake columns into memory; run off-peak).
     """
     kwargs: dict[str, Any] = {
         "dataset": dataset,
@@ -1349,6 +1352,7 @@ def inspect_model(
                 "data_type": data_type,
                 "cardinality": cardinality,
                 "total_size_bytes": col_total,
+                "size_source": size_source,
                 "dictionary_size_bytes": dict_size,
                 "data_size_bytes": data_size,
                 "hierarchy_size_bytes": hier_size,
@@ -1442,7 +1446,8 @@ def print_summary(
         if unknown_card:
             print(
                 f"Columns with unknown cardinality: {unknown_card} "
-                "(high-cardinality, key, and datetime hints skipped for those rows)."
+                "(set read_stats_from_data=True to compute them; "
+                "this can page Direct Lake columns into memory)."
             )
 
     dl = (
@@ -1501,6 +1506,7 @@ def print_summary(
             "data_type",
             "cardinality",
             "total_size",
+            "size_source",
             "dictionary_size",
             "pct_of_model",
             "hint_codes",
