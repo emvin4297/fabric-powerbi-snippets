@@ -682,6 +682,95 @@ def _storage_mode_from_partitions(partitions: pd.DataFrame) -> str | None:
     return "Mixed (" + ", ".join(labels) + ")"
 
 
+def _table_type_lookup(tables: pd.DataFrame) -> dict[str, str | None]:
+    """Map normalised table name -> VertiPaq Tables ``Type``."""
+    lookup: dict[str, str | None] = {}
+    if tables is None or tables.empty:
+        return lookup
+    name_col = _pick_column(tables, "Table Name", "Name")
+    if name_col is None:
+        return lookup
+    type_col = _pick_column(tables, "Type", "Table Type")
+    for _, row in tables.iterrows():
+        name = _normalize_name(row[name_col])
+        if not name:
+            continue
+        lookup[name] = None if type_col is None else _enum_name(row[type_col])
+    return lookup
+
+
+def _table_mode_lookup(partitions: pd.DataFrame) -> dict[str, str | None]:
+    """Map normalised table name -> partition storage-mode label."""
+    lookup: dict[str, list[str]] = {}
+    if partitions is None or partitions.empty:
+        return {}
+    name_col = _pick_column(partitions, "Table Name", "Table", "Name")
+    mode_col = _pick_column(partitions, "Mode", "Partition Mode", "Query Mode")
+    if name_col is None or mode_col is None:
+        return {}
+    for _, row in partitions.iterrows():
+        name = _normalize_name(row[name_col])
+        label = _storage_mode_label(row[mode_col])
+        if not name or not label:
+            continue
+        modes = lookup.setdefault(name, [])
+        if label not in modes:
+            modes.append(label)
+    out: dict[str, str | None] = {}
+    for name, modes in lookup.items():
+        if len(modes) == 1:
+            out[name] = modes[0]
+        else:
+            out[name] = "Mixed (" + ", ".join(modes) + ")"
+    return out
+
+
+def _is_virtual_or_calculated_table(table_type: str | None) -> bool:
+    """True for calculation groups, calculated tables, and field parameters."""
+    token = _type_token(table_type)
+    if not token:
+        return False
+    if "calculationgroup" in token:
+        return True
+    if "calculatedtable" in token or token == "calculated":
+        return True
+    if "fieldparameter" in token:
+        return True
+    return False
+
+
+def is_direct_lake_storage_table(
+    table_type: str | None,
+    table_mode: str | None,
+) -> bool:
+    """True when the table is a Direct Lake data table (not calc/import/virtual)."""
+    if _is_virtual_or_calculated_table(table_type):
+        return False
+    if table_mode is None:
+        return False
+    return "direct lake" in str(table_mode).lower()
+
+
+def should_emit_not_resident_note(
+    *,
+    table_type: str | None,
+    table_mode: str | None,
+    is_resident: bool | None,
+    total_size: int | None,
+) -> bool:
+    """True only for a Direct Lake data column that is not paged in and has no size.
+
+    Calculation groups, calculated tables, field parameters, and Import tables
+    in mixed models are excluded. A non-zero VertiPaq size means the column is
+    in memory, so the note is not applied even if ``Is Resident`` is False.
+    """
+    if is_resident is not False:
+        return False
+    if total_size is not None and total_size > 0:
+        return False
+    return is_direct_lake_storage_table(table_type, table_mode)
+
+
 def _model_summary_size(model_df: pd.DataFrame) -> tuple[int | None, int | None, int | None, str | None]:
     """Return (total_size, table_count, column_count, default_mode) from Model Summary."""
     if model_df is None or model_df.empty:
@@ -1234,6 +1323,8 @@ def inspect_model(
 
     usage = _column_usage_from_tom(model_id, workspace_id, relationships_df)
     row_counts = _table_row_counts(tables_df)
+    table_types = _table_type_lookup(tables_df)
+    table_modes = _table_mode_lookup(partitions_df)
 
     rows: list[dict[str, Any]] = []
     resident_count = 0
@@ -1293,12 +1384,17 @@ def inspect_model(
         )
         cardinality_unknown = _is_missing_number(cardinality)
 
-        if is_direct_lake:
-            if is_resident is False:
-                non_resident_count += 1
-            else:
-                resident_count += 1
-        elif is_resident is False:
+        table_key = _normalize_name(table_name)
+        table_type = table_types.get(table_key)
+        table_mode = table_modes.get(table_key)
+        table_is_dl = is_direct_lake_storage_table(table_type, table_mode)
+        not_resident = should_emit_not_resident_note(
+            table_type=table_type,
+            table_mode=table_mode,
+            is_resident=is_resident,
+            total_size=col_total,
+        )
+        if table_is_dl and is_resident is False:
             non_resident_count += 1
         else:
             resident_count += 1
@@ -1332,10 +1428,8 @@ def inspect_model(
             hint_count += 1
 
         col_note = None
-        if is_direct_lake and is_resident is False:
+        if not_resident:
             col_note = NOT_RESIDENT_NOTE
-        elif is_direct_lake:
-            col_note = DIRECT_LAKE_NOTE
         if cardinality_unknown:
             col_note = _join_notes(col_note, CARDINALITY_UNKNOWN_NOTE)
 
@@ -1480,6 +1574,7 @@ def print_summary(
                 "table_count",
                 "column_count",
                 "columns_with_hints",
+                "note",
                 "error_message",
             ],
         )

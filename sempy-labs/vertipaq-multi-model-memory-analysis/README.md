@@ -107,13 +107,13 @@ The script returns three pandas DataFrames.
 | `dictionary_share_pct` | Dictionary size as a percent of the column’s total size. |
 | `hint_codes` | Semicolon-separated codes (see below), or empty. |
 | `recommendation` | Short rule-based recommendation for those codes. |
-| `note` | Direct Lake residency note, unknown-cardinality note, or a failure message. |
+| `note` | Row-specific facts only: unknown cardinality, or a Direct Lake data column that is genuinely not resident (zero size). The generic Direct Lake residency warning lives on the model overview, not every row. |
 | `error_message` | Filled when a workspace or model fails; other models still complete. |
 | `checked_at_utc` | Run timestamp (UTC). |
 
 ### `model_overview_df` (one row per model)
 
-Ranked by `total_size_bytes` descending: workspace, model, storage mode, total size, **`size_source`**, table/column counts, how many columns received a hint, and any error.
+Ranked by `total_size_bytes` descending: workspace, model, storage mode, total size, **`size_source`**, table/column counts, how many columns received a hint, the model-level Direct Lake residency `note` when applicable, and any error.
 
 `size_source` is one of:
 
@@ -158,14 +158,14 @@ Set `read_stats_from_data=True` when you need real distinct counts and those hin
 
 - **Import:** DAX `DISTINCTCOUNT` on each column.
 - **Direct Lake:** Spark/SQL distinct counts on the lakehouse/warehouse.
-- The run **takes longer**, **may page Direct Lake columns into memory**, and should be scheduled **off-peak**.
+- The run **takes longer**, **may page Direct Lake columns into memory**, and should be scheduled **off-peak**. On a single mixed Direct Lake / Import model in testing it took roughly **3×** as long as the default (about 110 s vs 32 s). Runtime scales with the number of models and columns — use `include_models` to limit the set, or run off-peak.
 - Models are still not refreshed, exported, or written.
 
 The printed summary and each unknown row’s `note` point at this opt-in.
 
 ### Direct Lake residency
 
-Direct Lake only reports memory for columns that are currently **resident** (paged in). A cold column can show zero size even if it would be large after a query. The script copies `Is Resident` onto each row and adds a note on Direct Lake models. Do not treat a non-resident zero as a savings opportunity.
+Direct Lake only reports memory for columns that are currently **resident** (paged in). A cold column can show zero size even if it would be large after a query. The generic residency warning is emitted **once** on the model overview (`note`) and in the printed summary. A row-level not-resident note is only added for columns of **Direct Lake data tables** (the table’s partition mode is Direct Lake) that report zero size and `Is Resident = False`. Calculation groups, calculated tables, field parameters, and Import tables in mixed models are not flagged — even if `Is Resident` is False — and a non-zero VertiPaq size never gets that note. Do not treat a non-resident zero as a savings opportunity.
 
 The **model size** is the same snapshot. A VertiPaq Analyzer run on a cold mixed Direct Lake / Import model may show a few hundred KB; after columns (and their dictionaries) have been paged in, the same model can show tens of MB. Both figures can be correct for the residency at that moment. Use `size_source` to see whether the number came from Model Summary, the column-size sum, or `get_semantic_model_size`, and do not treat two runs as a regression without checking residency.
 
