@@ -46,8 +46,8 @@
     "title": "VertiPaq Memory Analysis Across Multiple Semantic Models with Semantic Link Labs",
     "title_de": "VertiPaq-Speicheranalyse über mehrere Semantikmodelle mit Semantic Link Labs",
     "title_en": "VertiPaq Memory Analysis Across Multiple Semantic Models with Semantic Link Labs",
-    "summary_de": "Read-only VertiPaq-Speicheranalyse über alle Semantikmodelle eines oder mehrerer Workspaces: konsolidierte Spalten- und Modellgrößen, Kardinalität und regelbasierte Sparhinweise. Direct-Lake-Ergebnisse spiegeln nur resident (eingelagerte) Spalten wider.",
-    "summary_en": "Read-only VertiPaq memory analysis across all semantic models in one or more workspaces: consolidated column and model sizes, cardinality, and rule-based savings hints. Direct Lake results reflect currently resident (paged-in) columns only.",
+    "summary_de": "Read-only VertiPaq-Speicheranalyse über alle Semantikmodelle eines oder mehrerer Workspaces: konsolidierte Spalten- und Modellgrößen, Kardinalität und regelbasierte Sparhinweise. Direct-Lake-Speicher und -Größe hängen von der aktuellen Residency ab und können zwischen Läufen stark schwanken.",
+    "summary_en": "Read-only VertiPaq memory analysis across all semantic models in one or more workspaces: consolidated column and model sizes, cardinality, and rule-based savings hints. Direct Lake memory and model size follow current residency and can differ a lot between runs.",
     "url": "https://github.com/emvin4297/fabric-powerbi-snippets/tree/main/sempy-labs/vertipaq-multi-model-memory-analysis",
     "image_url": "https://raw.githubusercontent.com/emvin4297/fabric-powerbi-snippets/main/sempy-labs/vertipaq-multi-model-memory-analysis/diagram.png",
     "tags": [

@@ -15,6 +15,12 @@ Verified against semantic-link-labs **0.19.0** (PyPI) and GitHub
 are still normalised defensively because older builds used the same titles
 with slightly different extras (for example ``Source Column``).
 
+``Cardinality`` is 0 in that Columns frame unless ``read_stats_from_data=True``
+(``cast_to_type`` turns missing ``Column Cardinality`` into 0). This script
+fills positive distinct counts from a read-only H$ storage-table DMV and
+stores NaN when cardinality is still unknown, so 0 is never treated as a
+real value. Model ``total_size_bytes`` is labelled with ``size_source``.
+
 Requires Semantic Link Labs in a Fabric notebook:
 
     %pip install semantic-link-labs --q
@@ -79,6 +85,7 @@ MODEL_OVERVIEW_COLUMNS = [
     "model_id",
     "storage_mode",
     "total_size_bytes",
+    "size_source",
     "table_count",
     "column_count",
     "resident_column_count",
@@ -157,11 +164,49 @@ HINT_TEXT = {
 
 DIRECT_LAKE_NOTE = (
     "Direct Lake: only resident (paged-in) columns report memory; results "
-    "reflect current residency, not the full potential size of every column."
+    "reflect current residency, not the full potential size of every column. "
+    "Model size can differ a lot between runs as columns page in or out."
 )
 NOT_RESIDENT_NOTE = (
     "Direct Lake: this column is not resident (not paged in); reported memory "
     "may be zero and does not represent full potential size."
+)
+CARDINALITY_UNKNOWN_NOTE = (
+    "Cardinality unknown: VertiPaq Analyzer reports 0 unless "
+    "read_stats_from_data=True (which can page Direct Lake columns in), and "
+    "the read-only storage-table DMV had no H$ hierarchy row count; "
+    "high-cardinality, key, and datetime hints skipped."
+)
+
+# SQLBI VertiPaq Analyzer: DISCOVER_STORAGE_TABLES H$ ROWS_COUNT includes
+# three system rows, so distinct count is ROWS_COUNT - 3.
+_HIERARCHY_CARDINALITY_OFFSET = 3
+
+_STORAGE_COLUMNS_QUERIES = (
+    """SELECT [DIMENSION_NAME], [ATTRIBUTE_NAME], [COLUMN_ID], [COLUMN_ENCODING], [DICTIONARY_SIZE]
+FROM $SYSTEM.DISCOVER_STORAGE_TABLE_COLUMNS
+WHERE [COLUMN_TYPE] = 'BASIC_DATA'""",
+    """EVALUATE
+SELECTCOLUMNS(
+    FILTER(INFO.STORAGETABLECOLUMNS(), [COLUMN_TYPE] = "BASIC_DATA"),
+    "DIMENSION_NAME", [DIMENSION_NAME],
+    "ATTRIBUTE_NAME", [ATTRIBUTE_NAME],
+    "COLUMN_ID", [COLUMN_ID],
+    "COLUMN_ENCODING", [COLUMN_ENCODING],
+    "DICTIONARY_SIZE", [DICTIONARY_SIZE]
+)""",
+)
+_STORAGE_HIERARCHY_QUERIES = (
+    """SELECT [DIMENSION_NAME], [TABLE_ID], [ROWS_COUNT]
+FROM $SYSTEM.DISCOVER_STORAGE_TABLES
+WHERE LEFT([TABLE_ID], 2) = 'H$'""",
+    """EVALUATE
+SELECTCOLUMNS(
+    FILTER(INFO.STORAGETABLES(), LEFT([TABLE_ID], 2) = "H$"),
+    "DIMENSION_NAME", [DIMENSION_NAME],
+    "TABLE_ID", [TABLE_ID],
+    "ROWS_COUNT", [ROWS_COUNT]
+)""",
 )
 
 
@@ -196,9 +241,11 @@ class AnalysisConfig:
     datetime_cardinality_ratio: float = 0.50
     datetime_min_cardinality: int = 10_000
     continue_on_error: bool = True
-    # False (default): do not query DAX/Spark for cardinality. True matches
-    # vertipaq_analyzer(read_stats_from_data=True) and can page Direct Lake
-    # columns into memory — leave False unless you need that extra statistic.
+    # False (default): do not run DAX DISTINCTCOUNT / Spark distinct counts.
+    # Cardinality then comes from VertiPaq Analyzer (often 0) plus a read-only
+    # DISCOVER_STORAGE_TABLES H$ fallback that does not page Direct Lake
+    # columns in. True matches vertipaq_analyzer(read_stats_from_data=True)
+    # and can page Direct Lake columns into memory.
     read_stats_from_data: bool = False
     save_to_lakehouse: bool = False
     output_workspace: str | None = None
@@ -416,6 +463,69 @@ def _join_notes(*parts: Any) -> str | None:
     return "; ".join(items) if items else None
 
 
+def _is_missing_number(value: Any) -> bool:
+    """True for None / NaN so 0 is never used as a missing-cardinality sentinel."""
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _strip_dax_column_name(name: Any) -> str:
+    """Drop INFO.* square brackets from evaluate_dax column names."""
+    text = str(name or "").strip()
+    if len(text) >= 2 and text.startswith("[") and text.endswith("]"):
+        return text[1:-1]
+    return text
+
+
+def _rename_storage_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Copy a DMV/INFO frame with bracket-free column names."""
+    if frame is None or not isinstance(frame, pd.DataFrame) or frame.empty:
+        return pd.DataFrame()
+    renamed = frame.copy()
+    renamed.columns = [_strip_dax_column_name(col) for col in renamed.columns]
+    return renamed
+
+
+def _parse_hierarchy_table_id(table_id: Any) -> tuple[str | None, str | None]:
+    """Split ``H$<table>$<column_id>`` used by DISCOVER_STORAGE_TABLES."""
+    text = str(table_id or "").strip()
+    if len(text) < 4 or text[:2].upper() != "H$":
+        return None, None
+    rest = text[2:]
+    sep = rest.rfind("$")
+    if sep < 0:
+        return None, None
+    table_part = rest[:sep].strip()
+    column_id = rest[sep + 1 :].strip()
+    if not table_part or not column_id:
+        return None, None
+    return table_part, column_id
+
+
+def _evaluate_dax_first_success(
+    dataset: str,
+    workspace: str,
+    queries: tuple[str, ...],
+) -> pd.DataFrame:
+    """Run evaluate_dax queries in order; return the first non-raising result."""
+    last_error: Exception | None = None
+    for dax_string in queries:
+        try:
+            frame = fabric.evaluate_dax(
+                dataset=dataset, workspace=workspace, dax_string=dax_string
+            )
+            return _as_frame(frame)
+        except Exception as exc:
+            last_error = exc
+    if last_error is not None:
+        print(f"  Storage-table DMV/INFO query failed: {last_error}")
+    return pd.DataFrame()
+
+
 def format_bytes(num: int | float | None) -> str:
     """Human-readable byte size for the printed summary."""
     if num is None:
@@ -579,6 +689,192 @@ def _model_summary_size(model_df: pd.DataFrame) -> tuple[int | None, int | None,
     columns = _as_optional_int(_first_present(row, "Column Count", "Columns"))
     default_mode = _storage_mode_label(_first_present(row, "Default Mode", "DefaultMode"))
     return total, tables, columns, default_mode
+
+
+def _sum_size_column(frame: pd.DataFrame, *candidates: str) -> int | None:
+    """Sum a size column when at least one numeric cell is present."""
+    if frame is None or frame.empty:
+        return None
+    size_col = _pick_column(frame, *candidates)
+    if size_col is None:
+        return None
+    total = 0.0
+    seen = False
+    for value in frame[size_col].tolist():
+        number = _as_optional_float(value)
+        if number is None:
+            continue
+        seen = True
+        total += number
+    if not seen:
+        return None
+    return int(total)
+
+
+def resolve_model_size(
+    *,
+    model_df: pd.DataFrame,
+    columns_df: pd.DataFrame,
+    tables_df: pd.DataFrame,
+    dataset: str,
+    workspace: str,
+) -> tuple[int | None, str | None]:
+    """Pick one model-size figure and label its origin.
+
+    Preference matches VertiPaq Analyzer: Model Summary ``Total Size`` (sum of
+    table data + dictionary + hierarchy + relationship + user-hierarchy
+    sizes), then the Tables frame, then the sum of Columns ``Total Size``
+    (data + dictionary + hierarchy only), then ``get_semantic_model_size``.
+    A zero Model Summary is treated as missing so a populated column sum is
+    not hidden behind a cold/empty sentinel.
+    """
+    summary_size, _, _, _ = _model_summary_size(model_df)
+    if summary_size is not None and summary_size > 0:
+        return summary_size, "model_summary"
+    table_sum = _sum_size_column(tables_df, "Total Size", "TotalSize")
+    if table_sum is not None and table_sum > 0:
+        return table_sum, "tables_total_size"
+    column_sum = _sum_size_column(columns_df, "Total Size", "TotalSize")
+    if column_sum is not None and column_sum > 0:
+        return column_sum, "columns_total_size"
+    try:
+        fallback = _as_optional_int(
+            labs.get_semantic_model_size(dataset=dataset, workspace=workspace)
+        )
+    except Exception as exc:
+        print(f"  get_semantic_model_size failed: {exc}")
+        fallback = None
+    if fallback is not None and fallback > 0:
+        return fallback, "get_semantic_model_size"
+    if summary_size == 0:
+        return 0, "model_summary"
+    if table_sum == 0:
+        return 0, "tables_total_size"
+    if column_sum == 0:
+        return 0, "columns_total_size"
+    if fallback == 0:
+        return 0, "get_semantic_model_size"
+    return None, None
+
+
+def _cardinality_lookup_from_storage_frames(
+    columns_frame: pd.DataFrame,
+    hierarchy_frame: pd.DataFrame,
+) -> dict[tuple[str, str], int]:
+    """Map (table, column) -> cardinality from storage-table DMV/INFO frames.
+
+    Native ``COLUMN_CARDINALITY`` is used when present and > 0. Otherwise
+    SQLBI's H$ hierarchy formula is applied: ``ROWS_COUNT - 3``. Rows with
+    ``ROWS_COUNT < 3`` (typical for Direct Lake columns that are not in
+    memory) are omitted so callers can store NaN instead of 0.
+    """
+    lookup: dict[tuple[str, str], int] = {}
+    cols = _rename_storage_frame(columns_frame)
+    hier = _rename_storage_frame(hierarchy_frame)
+    id_to_attr: dict[tuple[str, str], set[str]] = {}
+
+    if not cols.empty:
+        table_col = _pick_column(cols, "DIMENSION_NAME", "Table Name", "TABLE_NAME")
+        attr_col = _pick_column(cols, "ATTRIBUTE_NAME", "Column Name", "COLUMN_NAME")
+        id_col = _pick_column(cols, "COLUMN_ID")
+        native_card_col = _pick_column(
+            cols, "COLUMN_CARDINALITY", "Cardinality", "CARDINALITY"
+        )
+        if table_col is not None and attr_col is not None:
+            for _, row in cols.iterrows():
+                table = _normalize_name(row[table_col])
+                attr = _normalize_name(row[attr_col])
+                if not table or not attr:
+                    continue
+                if native_card_col is not None:
+                    native = _as_optional_int(row[native_card_col])
+                    if native is not None and native > 0:
+                        lookup[(table, attr)] = native
+                if id_col is not None:
+                    column_id = str(row[id_col] or "").strip()
+                    if column_id:
+                        id_to_attr.setdefault(
+                            (table, _normalize_name(column_id)), set()
+                        ).add(attr)
+
+    if hier.empty:
+        return lookup
+
+    dim_col = _pick_column(hier, "DIMENSION_NAME", "Table Name", "TABLE_NAME")
+    tid_col = _pick_column(hier, "TABLE_ID", "COLUMN_HIERARCHY_ID")
+    rows_col = _pick_column(hier, "ROWS_COUNT", "Rows Count")
+    if tid_col is None or rows_col is None:
+        return lookup
+
+    for _, row in hier.iterrows():
+        parsed_table, column_id = _parse_hierarchy_table_id(row[tid_col])
+        table = _normalize_name(
+            row[dim_col] if dim_col is not None else parsed_table
+        ) or _normalize_name(parsed_table)
+        rows_count = _as_optional_int(row[rows_col])
+        if not table or not column_id or rows_count is None:
+            continue
+        if rows_count < _HIERARCHY_CARDINALITY_OFFSET:
+            continue
+        card = int(rows_count) - _HIERARCHY_CARDINALITY_OFFSET
+        if card <= 0:
+            continue
+        names = {_normalize_name(column_id)}
+        names.update(id_to_attr.get((table, _normalize_name(column_id)), set()))
+        for attr in names:
+            if not attr:
+                continue
+            key = (table, attr)
+            previous = lookup.get(key)
+            if previous is None or card > previous:
+                lookup[key] = card
+    return lookup
+
+
+def fetch_storage_cardinality_lookup(
+    dataset: str,
+    workspace: str,
+) -> dict[tuple[str, str], int]:
+    """Read-only cardinality from storage-table DMVs / INFO functions.
+
+    Does not run DISTINCTCOUNT and does not page Direct Lake columns in.
+    """
+    try:
+        columns_frame = _evaluate_dax_first_success(
+            dataset, workspace, _STORAGE_COLUMNS_QUERIES
+        )
+        hierarchy_frame = _evaluate_dax_first_success(
+            dataset, workspace, _STORAGE_HIERARCHY_QUERIES
+        )
+        return _cardinality_lookup_from_storage_frames(columns_frame, hierarchy_frame)
+    except Exception as exc:
+        print(f"  Storage-table cardinality fallback failed: {exc}")
+        return {}
+
+
+def effective_cardinality(
+    analyzer_value: Any,
+    dmv_value: int | None,
+    *,
+    read_stats_from_data: bool,
+) -> float:
+    """Return a positive cardinality, or NaN when the value is unknown.
+
+    ``vertipaq_analyzer`` (0.19.0 and GitHub main) copies
+    ``list_columns(extended=True)['Column Cardinality']`` through
+    ``cast_to_type(..., 'int')``, which turns missing stats into **0**. That
+    0 is only replaced when ``read_stats_from_data=True`` (DAX DISTINCTCOUNT
+    or Spark/SQL distinct — and DAX can page Direct Lake columns in). A
+    stored 0 is therefore not treated as a real distinct count.
+    """
+    analyzer = _as_optional_int(analyzer_value)
+    if read_stats_from_data and analyzer is not None and analyzer > 0:
+        return float(analyzer)
+    if dmv_value is not None and dmv_value > 0:
+        return float(dmv_value)
+    if analyzer is not None and analyzer > 0:
+        return float(analyzer)
+    return float("nan")
 
 
 def _table_row_counts(tables: pd.DataFrame) -> dict[str, int | None]:
@@ -779,7 +1075,12 @@ def build_hints(
     used_in_hierarchy: bool,
     config: AnalysisConfig,
 ) -> tuple[list[str], str | None]:
-    """Return (hint_codes, combined recommendation text). Rule-based only."""
+    """Return (hint_codes, combined recommendation text). Rule-based only.
+
+    Cardinality-dependent hints are skipped when ``cardinality`` is None or
+    NaN (unknown). A stored 0 is not a distinct-count; callers must pass
+    NaN/None instead of 0 when the value is unknown.
+    """
     codes: list[str] = []
     # Non-resident Direct Lake columns do not have meaningful VertiPaq sizes.
     size_trustworthy = is_resident is not False
@@ -789,7 +1090,8 @@ def build_hints(
         and pct_of_model >= config.min_model_share_pct
         and (total_size or 0) > 0
     )
-    high_card = cardinality is not None and cardinality >= config.cardinality_threshold
+    card_known = not _is_missing_number(cardinality)
+    high_card = card_known and cardinality >= config.cardinality_threshold
 
     if (
         size_trustworthy
@@ -802,7 +1104,7 @@ def build_hints(
     if size_trustworthy and _is_datetime_type(data_type):
         ratio_hit = False
         if (
-            cardinality is not None
+            card_known
             and table_row_count
             and table_row_count > 0
             and cardinality >= config.datetime_min_cardinality
@@ -819,7 +1121,7 @@ def build_hints(
         and dict_share is not None
         and dict_share >= config.dictionary_share_pct
         and _is_text_type(data_type)
-        and (high_card or (cardinality is not None and cardinality >= 50_000))
+        and (high_card or (card_known and cardinality >= 50_000))
     ):
         codes.append("LARGE_DICTIONARY")
 
@@ -912,25 +1214,20 @@ def inspect_model(
     relationships_df = _section(result, "relationships")
 
     storage_mode = _storage_mode_from_partitions(partitions_df)
-    total_size, table_count, column_count, default_mode = _model_summary_size(model_df)
+    _, table_count, column_count, default_mode = _model_summary_size(model_df)
     if storage_mode is None:
         storage_mode = default_mode
 
     is_direct_lake = storage_mode is not None and "direct lake" in storage_mode.lower()
     model_note = DIRECT_LAKE_NOTE if is_direct_lake else None
 
-    if total_size is None and columns_df is not None and not columns_df.empty:
-        size_col = _pick_column(columns_df, "Total Size", "TotalSize")
-        if size_col is not None:
-            total_size = _as_optional_int(columns_df[size_col].map(_as_optional_float).sum())
-
-    if total_size is None:
-        try:
-            total_size = _as_optional_int(
-                labs.get_semantic_model_size(dataset=model_id, workspace=workspace_id)
-            )
-        except Exception as exc:
-            print(f"  get_semantic_model_size failed for '{model_name}': {exc}")
+    total_size, size_source = resolve_model_size(
+        model_df=model_df,
+        columns_df=columns_df,
+        tables_df=tables_df,
+        dataset=model_id,
+        workspace=workspace_id,
+    )
 
     usage = _column_usage_from_tom(model_id, workspace_id, relationships_df)
     row_counts = _table_row_counts(tables_df)
@@ -948,6 +1245,7 @@ def inspect_model(
             "model_id": model_id,
             "storage_mode": storage_mode,
             "total_size_bytes": total_size,
+            "size_source": size_source,
             "table_count": table_count,
             "column_count": column_count,
             "resident_column_count": None,
@@ -958,6 +1256,8 @@ def inspect_model(
             "checked_at_utc": checked_at,
         }
         return rows, overview
+
+    cardinality_lookup = fetch_storage_cardinality_lookup(model_id, workspace_id)
 
     for _, raw in columns_df.iterrows():
         table_name = _first_present(raw, "Table Name", "Table")
@@ -971,7 +1271,7 @@ def inspect_model(
             continue
 
         data_type = _enum_name(_first_present(raw, "Data Type", "DataType"))
-        cardinality = _as_optional_int(_first_present(raw, "Cardinality", "Column Cardinality"))
+        analyzer_card = _first_present(raw, "Cardinality", "Column Cardinality")
         col_total = _as_optional_int(_first_present(raw, "Total Size", "TotalSize"))
         dict_size = _as_optional_int(_first_present(raw, "Dictionary Size", "DictionarySize"))
         data_size = _as_optional_int(_first_present(raw, "Data Size", "DataSize"))
@@ -980,6 +1280,15 @@ def inspect_model(
         pct_model = _as_optional_float(_first_present(raw, "% DB", "% Model", "Percent DB", "Pct DB"))
         encoding = _enum_name(_first_present(raw, "Encoding", "Encoding Hint"))
         is_resident = _as_optional_bool(_first_present(raw, "Is Resident", "IsResident", "Resident"))
+        dmv_card = cardinality_lookup.get(
+            (_normalize_name(table_name), _normalize_name(column_name))
+        )
+        cardinality = effective_cardinality(
+            analyzer_card,
+            dmv_card,
+            read_stats_from_data=config.read_stats_from_data,
+        )
+        cardinality_unknown = _is_missing_number(cardinality)
 
         if is_direct_lake:
             if is_resident is False:
@@ -991,7 +1300,7 @@ def inspect_model(
         else:
             resident_count += 1
 
-        if pct_model is None and col_total is not None and total_size:
+        if col_total is not None and total_size:
             pct_model = round((float(col_total) / float(total_size)) * 100.0, 2)
 
         key = (_normalize_name(table_name), _normalize_name(column_name))
@@ -1005,7 +1314,7 @@ def inspect_model(
             column_name=column_name,
             column_type=column_type,
             data_type=data_type,
-            cardinality=cardinality,
+            cardinality=None if cardinality_unknown else cardinality,
             total_size=col_total,
             dictionary_size=dict_size,
             pct_of_model=pct_model,
@@ -1024,6 +1333,8 @@ def inspect_model(
             col_note = NOT_RESIDENT_NOTE
         elif is_direct_lake:
             col_note = DIRECT_LAKE_NOTE
+        if cardinality_unknown:
+            col_note = _join_notes(col_note, CARDINALITY_UNKNOWN_NOTE)
 
         rows.append(
             {
@@ -1072,6 +1383,7 @@ def inspect_model(
         "model_id": model_id,
         "storage_mode": storage_mode,
         "total_size_bytes": total_size,
+        "size_source": size_source,
         "table_count": table_count,
         "column_count": column_count,
         "resident_column_count": resident_count,
@@ -1125,6 +1437,13 @@ def print_summary(
         else 0
     )
     print(f"Columns with at least one savings hint: {hinted}")
+    if not column_df.empty and "cardinality" in column_df.columns:
+        unknown_card = int(column_df["cardinality"].isna().sum())
+        if unknown_card:
+            print(
+                f"Columns with unknown cardinality: {unknown_card} "
+                "(high-cardinality, key, and datetime hints skipped for those rows)."
+            )
 
     dl = (
         model_overview_df["storage_mode"].fillna("").str.contains("Direct Lake", case=False)
@@ -1152,6 +1471,7 @@ def print_summary(
                 "model_name",
                 "storage_mode",
                 "total_size",
+                "size_source",
                 "table_count",
                 "column_count",
                 "columns_with_hints",
