@@ -1,0 +1,234 @@
+/// Time Intelligence calculation group (YTD / MTD / QTD / PY / YoY / YoY %).
+///
+/// Paste into Power BI Desktop TMDL view (createOrReplace) or apply with Tabular Editor.
+/// Replace 'Date'[Date] with your marked date table column (contiguous calendar,
+/// active relationship to the fact table).
+///
+/// Precedence 20 is the Microsoft Learn time-intelligence example value.
+/// Higher precedence is applied first when several calculation groups are in
+/// the same query. Raise or lower this number if you already have other groups
+/// (for example currency conversion at a lower precedence).
+///
+/// Adding a calculation group sets DiscourageImplicitMeasures = True on the
+/// model. Explicit measures are required; implicit aggregations of columns
+/// are disabled in Live Connect.
+///
+/// DATESYTD year-end: the items below use the calendar year (31 December).
+/// For a fiscal year, add a year_end_date literal as the second argument,
+/// for example DATESYTD ( 'Date'[Date], "6-30" ) for years ending 30 June.
+///
+/// Future dates / blanks: each item intersects the time-intelligence window
+/// with dates <= the last date where SELECTEDMEASURE() is non-blank, so
+/// months after the last fact row stay blank and PY / YoY compare the same
+/// number of days (SQLBI "dates with data" pattern, without requiring a
+/// DatesWithSales calculated column).
+///
+/// Format strings: YoY % uses "0.0 %". Every other item keeps the base
+/// measure format via SELECTEDMEASUREFORMATSTRING().
+
+createOrReplace
+
+	table 'Time Intelligence'
+
+		calculationGroup
+			precedence: 20
+
+			/// Base value in the current filter context; blanks after last date with data.
+			calculationItem Current =
+					VAR LastDateWithData =
+					    CALCULATE (
+					        MAX ( 'Date'[Date] ),
+					        REMOVEFILTERS ( 'Date' ),
+					        NOT ISBLANK ( SELECTEDMEASURE () )
+					    )
+					RETURN
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        KEEPFILTERS ( 'Date'[Date] <= LastDateWithData )
+					    )
+
+				ordinal: 0
+
+				formatStringDefinition = SELECTEDMEASUREFORMATSTRING()
+
+			/// Month-to-date of the selected measure.
+			calculationItem MTD =
+					VAR LastDateWithData =
+					    CALCULATE (
+					        MAX ( 'Date'[Date] ),
+					        REMOVEFILTERS ( 'Date' ),
+					        NOT ISBLANK ( SELECTEDMEASURE () )
+					    )
+					RETURN
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        CALCULATETABLE (
+					            DATESMTD ( 'Date'[Date] ),
+					            'Date'[Date] <= LastDateWithData
+					        )
+					    )
+
+				ordinal: 1
+
+				formatStringDefinition = SELECTEDMEASUREFORMATSTRING()
+
+			/// Quarter-to-date of the selected measure.
+			calculationItem QTD =
+					VAR LastDateWithData =
+					    CALCULATE (
+					        MAX ( 'Date'[Date] ),
+					        REMOVEFILTERS ( 'Date' ),
+					        NOT ISBLANK ( SELECTEDMEASURE () )
+					    )
+					RETURN
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        CALCULATETABLE (
+					            DATESQTD ( 'Date'[Date] ),
+					            'Date'[Date] <= LastDateWithData
+					        )
+					    )
+
+				ordinal: 2
+
+				formatStringDefinition = SELECTEDMEASUREFORMATSTRING()
+
+			/// Year-to-date of the selected measure (calendar year).
+			/// Fiscal: DATESYTD ( 'Date'[Date], "6-30" ) inside CALCULATETABLE.
+			calculationItem YTD =
+					VAR LastDateWithData =
+					    CALCULATE (
+					        MAX ( 'Date'[Date] ),
+					        REMOVEFILTERS ( 'Date' ),
+					        NOT ISBLANK ( SELECTEDMEASURE () )
+					    )
+					RETURN
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        CALCULATETABLE (
+					            DATESYTD ( 'Date'[Date] ),
+					            'Date'[Date] <= LastDateWithData
+					        )
+					    )
+
+				ordinal: 3
+
+				formatStringDefinition = SELECTEDMEASUREFORMATSTRING()
+
+			/// Prior year (SAMEPERIODLASTYEAR). DATEADD ( 'Date'[Date], -1, YEAR ) is equivalent at day grain.
+			calculationItem PY =
+					VAR LastDateWithData =
+					    CALCULATE (
+					        MAX ( 'Date'[Date] ),
+					        REMOVEFILTERS ( 'Date' ),
+					        NOT ISBLANK ( SELECTEDMEASURE () )
+					    )
+					RETURN
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        CALCULATETABLE (
+					            SAMEPERIODLASTYEAR ( 'Date'[Date] ),
+					            'Date'[Date] <= LastDateWithData
+					        )
+					    )
+
+				ordinal: 4
+
+				formatStringDefinition = SELECTEDMEASUREFORMATSTRING()
+
+			/// Prior-year year-to-date (DATESYTD of SAMEPERIODLASTYEAR).
+			calculationItem 'PY YTD' =
+					VAR LastDateWithData =
+					    CALCULATE (
+					        MAX ( 'Date'[Date] ),
+					        REMOVEFILTERS ( 'Date' ),
+					        NOT ISBLANK ( SELECTEDMEASURE () )
+					    )
+					RETURN
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        CALCULATETABLE (
+					            DATESYTD ( SAMEPERIODLASTYEAR ( 'Date'[Date] ) ),
+					            'Date'[Date] <= LastDateWithData
+					        )
+					    )
+
+				ordinal: 5
+
+				formatStringDefinition = SELECTEDMEASUREFORMATSTRING()
+
+			/// Absolute year-over-year change: current minus prior year.
+			calculationItem YoY =
+					VAR LastDateWithData =
+					    CALCULATE (
+					        MAX ( 'Date'[Date] ),
+					        REMOVEFILTERS ( 'Date' ),
+					        NOT ISBLANK ( SELECTEDMEASURE () )
+					    )
+					VAR CurrentValue =
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        KEEPFILTERS ( 'Date'[Date] <= LastDateWithData )
+					    )
+					VAR PriorValue =
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        CALCULATETABLE (
+					            SAMEPERIODLASTYEAR ( 'Date'[Date] ),
+					            'Date'[Date] <= LastDateWithData
+					        )
+					    )
+					RETURN
+					    CurrentValue - PriorValue
+
+				ordinal: 6
+
+				formatStringDefinition = SELECTEDMEASUREFORMATSTRING()
+
+			/// Year-over-year percent: DIVIDE ( current - PY, PY ). Always a percent format.
+			calculationItem 'YoY %' =
+					VAR LastDateWithData =
+					    CALCULATE (
+					        MAX ( 'Date'[Date] ),
+					        REMOVEFILTERS ( 'Date' ),
+					        NOT ISBLANK ( SELECTEDMEASURE () )
+					    )
+					VAR CurrentValue =
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        KEEPFILTERS ( 'Date'[Date] <= LastDateWithData )
+					    )
+					VAR PriorValue =
+					    CALCULATE (
+					        SELECTEDMEASURE (),
+					        CALCULATETABLE (
+					            SAMEPERIODLASTYEAR ( 'Date'[Date] ),
+					            'Date'[Date] <= LastDateWithData
+					        )
+					    )
+					RETURN
+					    DIVIDE ( CurrentValue - PriorValue, PriorValue )
+
+				ordinal: 7
+
+				formatStringDefinition = "0.0 %"
+
+		column 'Time Calculation'
+			dataType: string
+			summarizeBy: none
+			sourceColumn: Name
+			sortByColumn: Ordinal
+
+			annotation SummarizationSetBy = Automatic
+
+		column Ordinal
+			dataType: int64
+			isHidden
+			formatString: 0
+			summarizeBy: none
+			sourceColumn: Ordinal
+
+			annotation SummarizationSetBy = Automatic
+
+		partition 'Time Intelligence' = calculationGroup
+			mode: import

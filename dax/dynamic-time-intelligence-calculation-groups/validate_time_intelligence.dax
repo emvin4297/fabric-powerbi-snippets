@@ -1,0 +1,45 @@
+-- Validate the Time Intelligence calculation group.
+-- Run in Power BI Desktop / Fabric DAX query view against a model that already
+-- has the group and a marked date table.
+--
+-- Replace:
+--   [Sales]              -> an existing explicit base measure (not an implicit column aggregation)
+--   'Date'[Year]         -> year column on the date table
+--   'Date'[Month]        -> month column (name or number; sort by month number in the model)
+--   'Time Intelligence'  -> calculation group table name (if you renamed it)
+--   'Time Calculation'   -> calculation group column name (if you renamed it)
+--
+-- Expected:
+--   Current matches the base measure for dates with data and is blank after the last fact date.
+--   MTD / QTD / YTD grow within the period and reset at period boundaries.
+--   PY is the same period last year, truncated to the same number of days as Current.
+--   PY YTD is last year's YTD through the corresponding day.
+--   YoY = Current - PY (same format as the base measure).
+--   YoY % is a ratio (0.113 = +11.3 %); the item format string is "0.0 %".
+-- DAX query view shows raw numeric values; confirm the percent format in a matrix visual
+-- or with the metadata query at the bottom of this file.
+
+EVALUATE
+SUMMARIZECOLUMNS (
+    'Date'[Year],
+    'Date'[Month],
+    'Time Intelligence'[Time Calculation],
+    "Value", [Sales]
+)
+ORDER BY
+    'Date'[Year],
+    'Date'[Month],
+    'Time Intelligence'[Time Calculation]
+
+-- Optional: one row per calculation item (expression, ordinal, format string).
+-- INFO.CALCULATIONITEMS is available on recent Power BI / Fabric engines
+-- (compatibility ~1601+). Skip this block if the function is not recognised.
+--
+-- EVALUATE
+-- SELECTCOLUMNS (
+--     INFO.CALCULATIONITEMS (),
+--     "Name", [Name],
+--     "Ordinal", [Ordinal],
+--     "Expression", [Expression],
+--     "FormatStringDefinition", [FormatStringDefinition]
+-- )
