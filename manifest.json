@@ -60,5 +60,25 @@
       "Power BI",
       "Direct Lake"
     ]
+  },
+  {
+    "date": "2026-12-11",
+    "category": "dax",
+    "title": "Dynamic Time Intelligence with Calculation Groups",
+    "title_de": "Dynamische Time Intelligence mit Calculation Groups",
+    "title_en": "Dynamic Time Intelligence with Calculation Groups",
+    "summary_de": "Calculation-Group-Muster für Time Intelligence (YTD, MTD, QTD, PY, YoY, YoY %) ohne Measure-Explosion: SELECTEDMEASURE mit DATESYTD/DATESMTD/DATESQTD/SAMEPERIODLASTYEAR, dynamische Format Strings und ein Fabric-Notebook (Semantic Link Labs TOMWrapper, Dry-Run standardmäßig), das die Gruppe idempotent in ein Semantikmodell schreibt.",
+    "summary_en": "Calculation-group pattern for time intelligence (YTD, MTD, QTD, PY, YoY, YoY %) without measure explosion: SELECTEDMEASURE with DATESYTD/DATESMTD/DATESQTD/SAMEPERIODLASTYEAR, dynamic format strings, and a Fabric notebook (Semantic Link Labs TOMWrapper, dry-run by default) that adds or updates the group in a semantic model.",
+    "url": "https://github.com/emvin4297/fabric-powerbi-snippets/tree/main/dax/dynamic-time-intelligence-calculation-groups",
+    "image_url": "https://raw.githubusercontent.com/emvin4297/fabric-powerbi-snippets/main/dax/dynamic-time-intelligence-calculation-groups/diagram.png",
+    "tags": [
+      "Power BI",
+      "DAX",
+      "Calculation Groups",
+      "Time Intelligence",
+      "TMDL",
+      "Semantic Link Labs",
+      "Format Strings"
+    ]
   }
 ]
