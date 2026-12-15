@@ -26,13 +26,14 @@ Empty category folders are placeholders; snippets will be added over time.
 | 2026-12-04 | [sempy-labs](sempy-labs/direct-lake-fallback-framing-check/) | [Direct Lake Fallback & Framing Check with Semantic Link Labs](sempy-labs/direct-lake-fallback-framing-check/) | Read-only health check for Direct Lake models: fallback risk, SKU guardrail utilisation, and stale framing vs. the latest Delta commit. |
 | 2026-12-08 | [sempy-labs](sempy-labs/vertipaq-multi-model-memory-analysis/) | [VertiPaq Memory Analysis Across Multiple Semantic Models with Semantic Link Labs](sempy-labs/vertipaq-multi-model-memory-analysis/) | Read-only VertiPaq memory analysis across all semantic models in one or more workspaces: consolidated sizes, cardinality, and rule-based savings hints. Direct Lake sizes follow current residency. |
 | 2026-12-11 | [dax](dax/dynamic-time-intelligence-calculation-groups/) | [Dynamic Time Intelligence with Calculation Groups](dax/dynamic-time-intelligence-calculation-groups/) | Calculation-group pattern for YTD, MTD, QTD, PY, YoY, and YoY % without measure explosion, including dynamic format strings and a dry-run Fabric notebook. |
+| 2026-12-15 | [power-query](power-query/query-folding-diagnostics/) | [Query Folding Diagnostics & Folding-Friendly Transformations in Power Query](power-query/query-folding-diagnostics/) | Diagnose whether Power Query steps still fold against Azure SQL (Value.Metadata, Value.NativeQuery with EnableFolding, Table.View tracing), and keep filter, columns, and group by before folding traps. |
 
 The machine-readable catalog is [`manifest.json`](manifest.json).
 
 ## Using a snippet
 
 1. Open the snippet folder and read its `README.md`.
-2. Copy the script or query into a Fabric notebook, pipeline, model, or SQL session as documented there.
+2. Copy the script or query into a Fabric notebook, pipeline, model, SQL session, or Power Query Advanced Editor as documented there.
 3. Keep the snippet's safe defaults (for example dry-run and 168-hour VACUUM retention) until you have reviewed the plan against your Lakehouse.
 
 ## License

@@ -80,5 +80,26 @@
       "Semantic Link Labs",
       "Format Strings"
     ]
+  },
+  {
+    "date": "2026-12-15",
+    "category": "power-query",
+    "title": "Query Folding Diagnostics & Folding-Friendly Transformations in Power Query",
+    "title_de": "Query-Folding-Diagnose & Folding-freundliche Transformationen in Power Query",
+    "title_en": "Query Folding Diagnostics & Folding-Friendly Transformations in Power Query",
+    "summary_de": "Diagnose, ob Power-Query-Schritte gegen Azure SQL / SQL Server noch folden (Value.Metadata, Value.NativeQuery mit EnableFolding, Table.View-Trace), plus folding-freundliche Schrittfolge (Filter, Spalten, Group By zuerst) gegenüber typischen Fallen (Index, Buffer, Quell-übergreifender Merge, Text.Proper).",
+    "summary_en": "Diagnose whether Power Query steps still fold against Azure SQL / SQL Server (Value.Metadata, Value.NativeQuery with EnableFolding, Table.View tracing), with a folding-friendly step order (filter, columns, group by first) versus typical traps (index, Buffer, cross-source merge, Text.Proper).",
+    "url": "https://github.com/emvin4297/fabric-powerbi-snippets/tree/main/power-query/query-folding-diagnostics",
+    "image_url": "https://raw.githubusercontent.com/emvin4297/fabric-powerbi-snippets/main/power-query/query-folding-diagnostics/diagram.png",
+    "tags": [
+      "Power BI",
+      "Power Query",
+      "M",
+      "Query Folding",
+      "Azure SQL",
+      "Sql.Database",
+      "Value.NativeQuery",
+      "Table.View"
+    ]
   }
 ]
