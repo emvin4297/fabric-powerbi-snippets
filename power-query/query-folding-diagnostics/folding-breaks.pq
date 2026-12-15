@@ -37,7 +37,8 @@ let
     // object from the same Sql.Database. That join cannot be a single SQL
     // statement. Combining sources can also hit the data-privacy firewall,
     // which buffers and stops folding. A join of two tables from the same
-    // Azure SQL database often still folds — see folding-fixed.pq.
+    // Azure SQL database can fold, depending on the connector and source —
+    // see folding-fixed.pq and verify with View Native Query / query plan.
     LocalCustomerMap = #table(
         type table [CustomerID = Int64.Type, Segment = text],
         {

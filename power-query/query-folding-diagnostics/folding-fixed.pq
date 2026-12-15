@@ -4,8 +4,13 @@
 // aggregated result.
 //
 // Same-source join: SalesLT.SalesOrderHeader to SalesLT.Customer on the same
-// Sql.Database connection. The SQL connector can fold this as a LEFT JOIN.
-// Confirm with View Native Query.
+// Sql.Database connection. Whether this join folds (as a SQL LEFT JOIN) depends
+// on the connector and the source. Folding indicators can be misleading: a step
+// can be marked as folding even when the join is not part of the native query.
+// Always verify with View Native Query ("View data source query") or the query
+// plan, and check that the SQL actually contains the JOIN. In a test against a
+// Fabric Lakehouse SQL analytics endpoint, the join was not part of the native
+// query.
 
 let
     Server = "<your-server>.database.windows.net",

@@ -7,9 +7,11 @@
 // (Microsoft Learn: Table.View, TripPin "Basic Query Folding").
 //
 // What it tells you
-//   If a later Table.SelectRows / SelectColumns / FirstN / Skip / Sort /
-//   RowCount is offered to the view, the matching On* / GetRowCount handler
-//   runs and the event is appended to Value.Metadata(result)[FoldingTrace].
+//   If a later Table.SelectRows / SelectColumns / FirstN / Skip / Sort is
+//   offered to the view, the matching On* handler runs and the event is
+//   appended to Value.Metadata(result)[FoldingTrace]. Table.RowCount invokes
+//   GetRowCount, which is only written to the Diagnostics.Trace output; it is
+//   not logged in FoldingTrace, because GetRowCount returns a number.
 //   Operations with no handler (Table.AddIndexColumn, Table.Buffer,
 //   Table.TransformColumns with Text.Proper, cross-source merges, …) fall
 //   through to the default behaviour on the inner table.
@@ -21,6 +23,10 @@
 //   from the unwrapped query. Confirm the original query with View Native
 //   Query or the query plan. FoldingTrace is metadata this function attaches
 //   with the `meta` operator — not a connector-provided field.
+//   Limitation: the FoldingTrace meta record may be null in Dataflow Gen2,
+//   because the engine does not propagate the metadata there. The
+//   Diagnostics.Trace output still works; use it (or View Native Query / the
+//   query plan on the original query) when FoldingTrace is null.
 //
 // Handler signatures match Microsoft Learn (TripPin Table.View lesson):
 //   GetType, GetRows, GetRowCount, OnTake, OnSkip, OnSelectColumns,
