@@ -101,5 +101,27 @@
       "Value.NativeQuery",
       "Table.View"
     ]
+  },
+  {
+    "date": "2026-12-18",
+    "category": "power-query",
+    "title": "Dynamic Date Table in Power Query (Fiscal Year, Working Days, German Public Holidays & ISO Week)",
+    "title_de": "Dynamische Datumstabelle in Power Query (Fiscal Year, Arbeitstage, deutsche Feiertage & ISO-KW)",
+    "title_en": "Dynamic Date Table in Power Query (Fiscal Year, Working Days, German Public Holidays & ISO Week)",
+    "summary_de": "Wiederverwendbare Power-Query-M-Funktion für eine lückenlose Datumstabelle ohne externe API: konfigurierbares Geschäftsjahr (Fiscal Year), bundeslandspezifische deutsche Feiertage für alle 16 Bundesländer (inkl. Osterformel & Duplikatschutz), Arbeitstage-Flags, ISO-8601-Kalenderwochen und relative Offsets.",
+    "summary_en": "Reusable pure Power Query M function generating a continuous date table with no external API: configurable fiscal year, German public holidays for all 16 federal states (Meeus/Jones/Butcher Easter algorithm with duplicate-safe grouped join), working-day flags, locale-independent ISO-8601 weeks, and relative offsets.",
+    "url": "https://github.com/emvin4297/fabric-powerbi-snippets/tree/main/power-query/dynamic-date-table-german-holidays-iso-week",
+    "image_url": "https://raw.githubusercontent.com/emvin4297/fabric-powerbi-snippets/main/power-query/dynamic-date-table-german-holidays-iso-week/diagram.png",
+    "tags": [
+      "Power BI",
+      "Power Query",
+      "M",
+      "Date Table",
+      "ISO Week",
+      "Fiscal Year",
+      "German Holidays",
+      "Working Days",
+      "Dataflow Gen2"
+    ]
   }
 ]
