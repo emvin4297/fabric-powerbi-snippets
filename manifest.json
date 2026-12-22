@@ -123,5 +123,24 @@
       "Working Days",
       "Dataflow Gen2"
     ]
+  },
+  {
+    "date": "2026-12-22",
+    "category": "sempy-labs",
+    "title": "Workspace-level Surge Protection Audit with Semantic Link Labs",
+    "title_de": "Workspace-Surge-Protection-Audit mit Semantic Link Labs",
+    "title_en": "Workspace-level Surge Protection Audit with Semantic Link Labs",
+    "summary_de": "Read-only Audit und Validierung der Kapazitäts- und Workspace-Surge-Protection-Regeln sowie blockierter und mission-kritischer Workspaces; Apply der Workspace-Regel nur opt-in.",
+    "summary_en": "Read-only audit and validation of capacity and workspace surge protection rules, blocked and mission-critical workspaces, with opt-in apply of the workspace consumption rule.",
+    "url": "https://github.com/emvin4297/fabric-powerbi-snippets/tree/main/sempy-labs/workspace-surge-protection-audit",
+    "image_url": "https://raw.githubusercontent.com/emvin4297/fabric-powerbi-snippets/main/sempy-labs/workspace-surge-protection-audit/diagram.png",
+    "tags": [
+      "Microsoft Fabric",
+      "Semantic Link Labs",
+      "sempy_labs",
+      "Surge Protection",
+      "Capacity Management",
+      "Governance"
+    ]
   }
 ]
