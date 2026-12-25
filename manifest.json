@@ -142,5 +142,25 @@
       "Capacity Management",
       "Governance"
     ]
+  },
+  {
+    "date": "2026-12-25",
+    "category": "pyspark-fabric",
+    "title": "Fabric Policies (Preview): Capacity-scoped ItemCreation PolicySet Validator & Automation Template",
+    "title_de": "Fabric Policies (Preview): Kapazitätsbezogener ItemCreation-PolicySet-Validator & Automatisierungsvorlage",
+    "title_en": "Fabric Policies (Preview): Capacity-scoped ItemCreation PolicySet Validator & Automation Template",
+    "summary_de": "Validiert und erzeugt kapazitätsbezogene ItemCreation-PolicySets (Preview): GUID- und API-Item-Typ-Prüfung, automatisches 50-ID-Batching, Live-Regel-Diff und Dry-Run. Schreiben nur opt-in; Aktivierung bleibt ein separater Kapazitätsadmin-Schritt.",
+    "summary_en": "Validate, batch, and dry-run capacity-scoped ItemCreation PolicySets (Preview): GUID and API item-type checks, automatic 50-ID batching, live rule diff, and opt-in create/update. Activation stays a separate capacity-admin step.",
+    "url": "https://github.com/emvin4297/fabric-powerbi-snippets/tree/main/pyspark-fabric/fabric-policies-item-creation-validator",
+    "image_url": "https://raw.githubusercontent.com/emvin4297/fabric-powerbi-snippets/main/pyspark-fabric/fabric-policies-item-creation-validator/diagram.png",
+    "tags": [
+      "Microsoft Fabric",
+      "Fabric Policies",
+      "ItemCreation",
+      "PolicySet",
+      "Governance",
+      "REST API",
+      "Capacity Management"
+    ]
   }
 ]
